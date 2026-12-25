@@ -2,7 +2,7 @@ import { homedir } from "node:os"
 import { join } from "node:path"
 import { Plugin } from "@opencode/plugin"
 import { OpenCodeAdapter } from "./adapter-opencode.ts"
-import { RoomsRpc, RPC_ID } from "./rpc.ts"
+import { RoomsRpc } from "./rpc.ts"
 import { RoomError, RoomService } from "./service.ts"
 import { RoomStore } from "./store.ts"
 import type { AgentRef, DecisionCategory, DecisionOption, MemberRole, ReportType, ResolutionKind } from "./types.ts"
@@ -66,13 +66,17 @@ function plain<T>(value: T): any {
 const TEST_NEED_PATTERN =
   /(?:待|请|需要|等待|交由)[^\n。]{0,14}(?:用户|玩家|你|人类)?[^\n。]{0,10}(?:测试|验收|试听|试驾|试玩|实机检查|确认|查看)|(?:试听|试驾|验收|试玩)[^\n。]{0,6}(?:门禁|检查)|(?:用户|玩家|你)[^\n。]{0,6}(?:试听|试驾|试玩|验收)/u
 
-function testCardReminder(service: RoomService, roomId: string, memberId: string, text: string): string | undefined {
+function testCardReminder(service: RoomService, roomId: string, memberId: string, text: string, remindedAt: Map<string, number>): string | undefined {
   const value = String(text ?? "")
   if (!TEST_NEED_PATTERN.test(value)) return undefined
   const hasPending = service
     .listDecisions({ roomId, state: "pending" })
     .some((d) => d.category === "player_test" && d.submittedByManagerId === memberId)
   if (hasPending) return undefined
+  const key = `${roomId}:${memberId}`
+  const now = Date.now()
+  if (now - (remindedAt.get(key) ?? 0) < 10 * 60 * 1000) return undefined
+  remindedAt.set(key, now)
   return "你的消息提到需要用户亲自测试/验收，但还没有提交玩家测试请求，用户不会在「待决策」里看到它。请立即调用 room_test_request（写清目标、准备、步骤、预期，并尽量提供 launchKind/launchValue 一键启动），不要只在聊天里说。"
 }
 
@@ -97,6 +101,7 @@ export default Plugin.define({
   async setup(ctx) {
     const c = ctx as unknown as PluginContextLike
     const service = await openService(c)
+    const testReminders = new Map<string, number>()
 
     await c.tool.transform((draft) => {
       const add = (
@@ -176,7 +181,7 @@ export default Plugin.define({
             expectsReply: input.expectsReply ?? "if_useful",
             parentMessageId: input.parentMessageId ?? null,
           })
-          const reminder = testCardReminder(service, input.roomId, member.id, input.text)
+          const reminder = testCardReminder(service, input.roomId, member.id, input.text, testReminders)
           return reminder ? { message: res.message, deliveries: res.deliveries, reminder } : { message: res.message, deliveries: res.deliveries }
         },
       )
@@ -193,7 +198,7 @@ export default Plugin.define({
         async (input, context) => {
           const member = requireMember(service, input.roomId, context.sessionID)
           const message = await service.postStatus(member.id, input.roomId, input.text)
-          const reminder = testCardReminder(service, input.roomId, member.id, input.text)
+          const reminder = testCardReminder(service, input.roomId, member.id, input.text, testReminders)
           return reminder ? { message, reminder } : { message }
         },
       )
@@ -271,7 +276,7 @@ export default Plugin.define({
           const task = service.getTask(input.taskId)
           const worker = requireMember(service, task.roomId, context.sessionID)
           const report = await service.reportTask({ taskId: input.taskId, workerMemberId: worker.id, type: input.type as ReportType, text: input.text })
-          const reminder = testCardReminder(service, task.roomId, worker.id, input.text)
+          const reminder = testCardReminder(service, task.roomId, worker.id, input.text, testReminders)
           return reminder ? { ...report, reminder } : report
         },
       )
@@ -393,6 +398,7 @@ export default Plugin.define({
           const member = requireMember(service, input.roomId, context.sessionID)
           const taskIds: string[] = input.taskIds ?? []
           const blockingScope = input.blockingScope ?? (taskIds.length > 0 ? "task" : "none")
+          testReminders.delete(`${input.roomId}:${member.id}`)
           return service.requestDecision({
             roomId: input.roomId,
             managerMemberId: member.id,
@@ -497,17 +503,6 @@ export default Plugin.define({
       )
     })
 
-    let lastRoomEvent = 0
-    const emitChanged = async (roomId: string) => {
-      const now = Date.now()
-      if (now - lastRoomEvent < 25) return
-      lastRoomEvent = now
-      try {
-        await registration?.events.emit("changed", { roomId })
-      } catch {}
-    }
-
-    let registration: { events: { emit: (name: string, data: any) => Promise<void> } } | undefined
     try {
       const handlers: Record<string, (input: any, context?: any) => Promise<any>> = {
         overview: async () => {
@@ -603,7 +598,7 @@ export default Plugin.define({
       for (const [key, fn] of Object.entries(handlers)) {
         wrapped[key] = async (input, rpcCtx) => plain(await fn(input, rpcCtx))
       }
-      registration = await c.rpc.register(RoomsRpc as any, wrapped)
+      await c.rpc.register(RoomsRpc as any, wrapped)
     } catch (error) {
       console.error("[opencode-rooms] rpc register failed:", error)
     }
@@ -686,8 +681,6 @@ export default Plugin.define({
     })()
 
     console.log(`[opencode-rooms] loaded (${service.listRooms().length} rooms)`)
-    void emitChanged
-    void RPC_ID
 
     return () => {
       controller.abort()

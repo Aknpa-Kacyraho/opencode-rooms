@@ -1,6 +1,6 @@
 {
   "name": "opencode-rooms",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "type": "module",
   "description": "Room-based collaboration, layered management, player-test requests and decision inbox for OpenCode sessions",
   "license": "MIT",
@@ -26,7 +26,7 @@
     "./rpc": "./src/rpc.ts",
     "./gui-experimental": "./gui/plugin.toml"
   },
-  "files": ["src", "gui", "docs", "README.md", "LICENSE"],
+  "files": ["src", "gui", "docs", "README.md", "CHANGELOG.md", "LICENSE"],
   "scripts": {
     "test": "node --test --experimental-strip-types test/*.test.ts",
     "typecheck": "tsc --noEmit",

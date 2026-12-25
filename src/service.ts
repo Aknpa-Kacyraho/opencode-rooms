@@ -731,9 +731,26 @@ export class RoomService {
         this.now(),
       )
     }
+    let queued = 0
     for (const p of planned) {
+      // Re-check right before dispatch: a pause / cancel that happened while we were
+      // dispatching an earlier target must stop remaining automatic deliveries.
+      if (!humanInitiated) {
+        const run = this.getActiveRun(roomId)
+        if (!run || run.state === "paused" || run.state === "cancelled" || run.state === "completed" || run.state === "waiting_decision") {
+          const now = this.now()
+          const row = this.store.get("SELECT * FROM deliveries WHERE id = ?", p.deliveryId) as any
+          this.store.run("UPDATE deliveries SET state = 'cancelled', updated_at = ? WHERE id = ? AND state = 'queued'", now, p.deliveryId)
+          if (row?.state === "queued") {
+            this.store.run("UPDATE runs SET used_wakes = MAX(used_wakes - 1, 0), updated_at = ? WHERE id = ?", now, run?.id ?? "")
+            this.store.run("UPDATE chain_wakes SET wake_count = MAX(wake_count - 1, 0) WHERE chain_id = ? AND room_id = ?", chainId, roomId)
+          }
+          skipped.push({ memberId: p.member.id, reason: `run_${run?.state ?? "missing"}` })
+          continue
+        }
+      }
       const text = render(p.member)
-      await this.dispatch(p.deliveryId, {
+      const delivery = await this.dispatch(p.deliveryId, {
         roomId,
         member: p.member,
         text,
@@ -747,8 +764,10 @@ export class RoomService {
         },
         delivery: "queue",
       })
+      if (delivery.state === "admitted" || delivery.state === "unknown") queued++
+      else skipped.push({ memberId: p.member.id, reason: "delivery_failed" })
     }
-    return { queued: planned.length, skipped }
+    return { queued, skipped }
   }
 
   async sendMessage(input: {
@@ -941,6 +960,11 @@ export class RoomService {
       chainId,
       depth: 0,
     })
+    if (sent.deliveries.queued === 0) {
+      const reason = sent.deliveries.skipped[0]?.reason ?? "wake_skipped"
+      this.store.run("UPDATE tasks SET state = 'cancelled', updated_at = ? WHERE id = ?", this.now(), id)
+      throw new RoomError("wake_failed", `Worker was not woken (${reason}); task was not assigned`)
+    }
     return { task, message: sent.message, deliveries: sent.deliveries }
   }
 
@@ -949,6 +973,7 @@ export class RoomService {
     const worker = this.requireActiveMember(task.roomId, input.workerMemberId)
     if (task.assignedToMemberId !== worker.id) throw new RoomError("not_assignee", "Only the assigned worker can report this task")
     if (["done", "failed", "cancelled"].includes(task.state)) throw new RoomError("task_closed", `Task is already ${task.state}`)
+    if (task.state === "waiting_decision") throw new RoomError("task_waiting_decision", "Task is waiting for a human decision; wait for the resolution before reporting again")
     const text = input.text?.trim()
     if (!text) throw new RoomError("empty_report", "Report text is required")
     const now = this.now()
@@ -1126,7 +1151,7 @@ export class RoomService {
       const t = this.getTaskRow(tid)
       if (t.roomId !== input.roomId) throw new RoomError("task_room_mismatch", "Decision references a task in another room")
     }
-    const blockingScope = input.blockingScope ?? "none"
+    const blockingScope = input.blockingScope ?? (isPlayerTest && taskIds.length > 0 ? "task" : "none")
     const id = this.id("dec")
     const now = this.now()
     this.store.transaction(() => {
@@ -1261,15 +1286,19 @@ export class RoomService {
         }
       }
     })
-    const run = this.getRunRow(decision.runId)
     const chosen = decision.options.find((o) => o.id === selected)
     const resolutionText =
       `[Decision ${decision.id} resolved by human]\nKind: ${input.kind}\n` +
       (selected ? `Selected: ${selected}${chosen ? ` (${chosen.label})` : ""}\n` : "") +
       (input.instruction ? `Instruction: ${input.instruction}\n` : "") +
       `State: ${nextState}. Continue coordinating within the existing scope and budget.`
-    // Human decision wakes the manager as a new human-initiated chain.
-    const manager = this.getMemberRow(decision.submittedByManagerId)
+    // Human decision wakes the current Manager (if the submitter was replaced) as a human-initiated chain.
+    let manager = this.getMemberRow(decision.submittedByManagerId)
+    const roomNow = this.getRoomRow(decision.roomId)
+    if (decision.category !== "player_test" && roomNow.rootManagerMemberId && roomNow.rootManagerMemberId !== manager.id) {
+      const current = this.getMemberRow(roomNow.rootManagerMemberId)
+      if (current.leftAt === null) manager = current
+    }
     const msg = await this.sendMessage({
       roomId: decision.roomId,
       senderKind: "human",
@@ -1307,7 +1336,6 @@ export class RoomService {
       deliveries.queued += wmsg.deliveries.queued
       deliveries.skipped.push(...wmsg.deliveries.skipped)
     }
-    void run
     return {
       decision: this.getDecisionRow(decision.id),
       resolution: this.mapResolution(this.store.get("SELECT * FROM resolutions WHERE id = ?", resolutionId)),
@@ -1400,7 +1428,6 @@ export class RoomService {
       run,
       tasks: this.listTasks(roomId, run?.id),
       decisions: this.listDecisions({ roomId }),
-      artifacts: this.listArtifacts(roomId),
       deliveries: this.listDeliveries(roomId).slice(0, 100),
     }
   }

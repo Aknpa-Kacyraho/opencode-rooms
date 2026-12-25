@@ -99,9 +99,11 @@ test("work run budget: reserved wake, exhaustion, and continue never resets budg
     await t.service.reportTask({ taskId: taskA.id, workerMemberId: workerA.id, type: "completed", text: "done" })
     // complete taskA to free workerA, then try assigning again
     t.store.run("UPDATE tasks SET state = 'done' WHERE id = ?", taskA.id)
-    const blocked = await t.service.assignTask({ roomId: room.id, managerMemberId: manager.id, workerMemberId: workerA.id, objective: "third" })
-    assert.equal(blocked.deliveries.queued, 0)
-    assert.equal(blocked.deliveries.skipped[0].reason, "budget_reserved_for_manager")
+    await assert.rejects(
+      () => t.service.assignTask({ roomId: room.id, managerMemberId: manager.id, workerMemberId: workerA.id, objective: "third" }),
+      /wake_failed.*budget_reserved_for_manager/,
+    )
+    assert.equal(t.service.listTasks(room.id).find((x) => x.objective === "third")?.state, "cancelled")
     assert.equal(t.service.getActiveRun(room.id)!.usedWakes, 2)
 
     // Manager's own wake still works using the reserved slot.
@@ -289,6 +291,21 @@ test("setManager transfers role and revokes the old manager's ability to assign"
       () => t.service.assignTask({ roomId: room.id, managerMemberId: manager.id, workerMemberId: workerA.id, objective: "nope" }),
       /forbidden/,
     )
+    // A decision submitted by the old Manager wakes the current Manager when resolved.
+    const decision = await t.service.requestDecision({
+      roomId: room.id,
+      managerMemberId: workerA.id,
+      category: "direction",
+      title: "New manager asks",
+      summary: "s",
+      reasonForEscalation: "r",
+      options: [{ id: "a", label: "A", description: "a" }],
+    })
+    const before = t.adapter.delivered.length
+    const resolved = await t.service.resolveDecision({ decisionId: decision.id, kind: "continue", idempotencyKey: "new-mgr" })
+    assert.equal(resolved.deliveries.queued, 1)
+    assert.equal(t.adapter.delivered.length, before + 1)
+    assert.equal(t.adapter.delivered.at(-1)!.member.id, workerA.id)
   } finally {
     t.cleanup()
   }
@@ -622,6 +639,10 @@ test("player_test: a managed Worker can submit a test request directly; resoluti
     assert.equal(d.test?.launch?.value, "godot --path .")
     assert.equal(d.test?.steps.length, 2)
     assert.equal(t.service.getTask(task.task.id).state, "waiting_decision")
+    await assert.rejects(
+      () => t.service.reportTask({ taskId: task.task.id, workerMemberId: workerA.id, type: "progress", text: "still working" }),
+      /task_waiting_decision/,
+    )
     const deliveredBefore = t.adapter.delivered.length
     const res = await t.service.resolveDecision({ decisionId: d.id, kind: "select_option", selectedOptionId: "pass", idempotencyKey: "test-pass" })
     assert.equal(res.deliveries.queued, 1, "submitter and resumed assignee are the same worker: only one wake")

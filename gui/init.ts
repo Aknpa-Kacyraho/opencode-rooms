@@ -289,6 +289,14 @@ export default plugin.defineWindow((ctx: Any) => {
   }
 
   async function resolveDecision(decisionId: string, kind: string, optionId?: string) {
+    const pty = testTerminals[decisionId]
+    if (pty) {
+      try {
+        pty.Close?.()
+      } catch {}
+      delete testTerminals[decisionId]
+      if (runningTestId === decisionId) runningTestId = ""
+    }
     const res = await rpc("resolveDecision", {
       decisionId,
       kind,
@@ -748,8 +756,11 @@ export default plugin.defineWindow((ctx: Any) => {
               : null,
             launch
               ? ui.col({ gap: 4, w: "full" }, [
-                  ui.box({ w: "full", px: 8, py: 6, radius: 6, fill: "surface-2" }, [
+                  ui.box({ w: "full", px: 8, py: 6, radius: 6, fill: "surface-2", gap: 3 }, [
                     ui.text(launch.value, { size: 11, mono: true, selectable: true, wrap: true }),
+                    launch.kind === "command"
+                      ? ui.text(`工作目录：${launch.cwd || currentWorkspace()}`, { size: 10, color: "text-weak", truncate: true })
+                      : null,
                   ]),
                   ui.row({ gap: 6, align: "center", w: "full" }, [
                     launch.kind === "url"
@@ -835,28 +846,6 @@ export default plugin.defineWindow((ctx: Any) => {
     ])
   }
 
-  function artifactsTab(view: Any) {
-    const artifacts = state?.artifacts ?? []
-    const members = state?.members ?? []
-    const nameOf = (id: string) => members.find((m: Any) => m.id === id)?.name ?? id
-    return ui.col({ w: "full", grow: 1, minH: 0, gap: 8, scrollY: true }, [
-      ui.text("共享产物", { size: 11, color: "text-weak" }),
-      ...artifacts.map((a: Any) =>
-        ui.col({ key: `art-${a.id}`, w: "full", gap: 2, px: 8, py: 6, radius: 6, fill: "surface-1" }, [
-          ui.row({ gap: 6, align: "center" }, [
-            ui.text(a.name, { size: 12, weight: "semibold" }),
-            ui.badge({ text: `v${a.version}`, variant: "neutral" }),
-            ui.text(`${a.sizeBytes} B`, { size: 11, color: "text-weak" }),
-            ui.text(nameOf(a.publisherMemberId), { size: 11, color: "text-weak", grow: 1, truncate: true }),
-          ]),
-          a.description ? ui.text(a.description, { size: 11, color: "text-weak", wrap: true }) : null,
-          ui.text(`id: ${a.id} · sha256 ${String(a.sha256).slice(0, 16)}…`, { size: 10, color: "text-weak", truncate: true }),
-        ]),
-      ),
-      artifacts.length === 0 ? ui.text("暂无共享产物", { size: 12, color: "text-weak" }) : null,
-    ])
-  }
-
   function roomHeader(view: Any) {
     const room = state?.room
     const run = state?.run
@@ -915,7 +904,7 @@ export default plugin.defineWindow((ctx: Any) => {
           }))
         : null,
       ui.row({ gap: 6, align: "center", w: "full" }, [
-        ...["chat:群聊", "members:成员", "decisions:待决策", "artifacts:产物"].map((pair) => {
+        ...["chat:群聊", "members:成员", "decisions:待决策"].map((pair) => {
           const [id, label] = pair.split(":")
           return ui.button({
             key: `tab-${id}`,
@@ -939,7 +928,7 @@ export default plugin.defineWindow((ctx: Any) => {
     return ui.col({ grow: 1, minH: 0, w: "full", gap: 8, px: 4 }, [
       roomHeader(view),
       ui.divider(),
-      tab === "chat" ? chatTab(view) : tab === "members" ? membersTab(view) : tab === "decisions" ? decisionsTab(view) : artifactsTab(view),
+      tab === "chat" ? chatTab(view) : tab === "members" ? membersTab(view) : decisionsTab(view),
     ])
   }
 
@@ -1045,10 +1034,19 @@ export default plugin.defineWindow((ctx: Any) => {
 
   // Background refresh so new messages, test requests and decisions show up even
   // when the Rooms panel is closed, and trigger toast/desktop notifications.
+  let lastBusySig = ""
   task.spawn(async () => {
     while (!task.signal.aborted) {
       await task.wait(2.5)
       await refresh()
+      let busySig = ""
+      try {
+        busySig = (state?.members ?? []).map((m: Any) => `${m.id}:${Sessions.Get(m.agent?.sessionId)?.busy ? 1 : 0}`).join(",")
+      } catch {}
+      if (busySig !== lastBusySig) {
+        lastBusySig = busySig
+        bump()
+      }
     }
   })
 })
