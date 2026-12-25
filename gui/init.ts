@@ -1161,7 +1161,7 @@ export default plugin.defineWindow((ctx: Any) => {
       const isPending = d.state === "pending"
       const isTest = d.category === "player_test"
       const test = isTest ? d.test : null
-      const expanded = expandedDecision === d.id || isTest
+      const expanded = isPending ? expandedDecision === d.id || isTest : expandedDecision === d.id
       const launch = test?.launch
       const terminal = testTerminals[d.id]
 
@@ -1226,20 +1226,35 @@ export default plugin.defineWindow((ctx: Any) => {
       return ui.col({ key: `dec-${d.id}`, w: "full", gap: 6, px: 10, py: 8, radius: 8, fill: "surface-1", border: isPending && isTest ? "status-warning" : "border-weak", borderWidth: 1 }, [
         ui.row({ gap: 6, align: "center", w: "full" }, [
           ui.text(d.title, { size: 13, weight: "semibold", grow: 1, wrap: true }),
-          ui.badge({ text: isPending ? (isTest ? "待玩家测试" : "待决策") : d.state, variant: isPending ? "warning" : "neutral" }),
+          ui.badge({
+            text: isPending
+              ? isTest
+                ? "待玩家测试"
+                : "待决策"
+              : d.state === "approved"
+                ? "已处理"
+                : d.state === "rejected"
+                  ? "已拒绝"
+                  : d.state === "cancelled"
+                    ? "已取消"
+                    : d.state,
+            variant: isPending ? "warning" : "neutral",
+          }),
           ui.badge({ text: isTest ? "玩家测试" : d.category, variant: "subtle" }),
         ]),
         ui.text(
           `由 ${nameOf(d.submittedByManagerId)} 提交${(d.taskIds ?? []).length ? ` · 关联 ${d.taskIds.length} 个任务` : ""}${d.blockingScope === "room" ? " · 阻塞房间调度" : ""}`,
           { size: 11, color: "text-weak" },
         ),
-        isTest && test
-          ? testBody
-          : ui.col({ gap: 6, w: "full" }, [
-              ui.text(d.summary, { size: 12, wrap: true }),
-              ui.text(`为什么需要你：${d.reasonForEscalation}`, { size: 11, color: "text-weak", wrap: true }),
-              d.impactIfDeferred ? ui.text(`暂不处理：${d.impactIfDeferred}`, { size: 11, color: "text-weak", wrap: true }) : null,
-            ]),
+        expanded
+          ? isTest && test
+            ? testBody
+            : ui.col({ gap: 6, w: "full" }, [
+                ui.text(d.summary, { size: 12, wrap: true }),
+                ui.text(`为什么需要你：${d.reasonForEscalation}`, { size: 11, color: "text-weak", wrap: true }),
+                d.impactIfDeferred ? ui.text(`暂不处理：${d.impactIfDeferred}`, { size: 11, color: "text-weak", wrap: true }) : null,
+              ])
+          : null,
         expanded
           ? ui.col({ gap: 6, w: "full" }, (d.options ?? []).map((o: Any) => {
               const rec = o.id === d.recommendedOptionId || o.recommended
@@ -1263,9 +1278,16 @@ export default plugin.defineWindow((ctx: Any) => {
             }))
           : null,
         ui.row({ gap: 6, align: "center", w: "full" }, [
-          !expanded
-            ? ui.button({ text: "展开选项", size: "small", variant: "ghost", onPress: () => { expandedDecision = d.id; bump() } })
-            : null,
+          !isPending
+            ? ui.button({
+                text: expanded ? "收起" : "展开详情",
+                size: "small",
+                variant: "outline",
+                onPress: () => { expandedDecision = expanded ? "" : d.id; bump() },
+              })
+            : !expanded
+              ? ui.button({ text: "展开选项", size: "small", variant: "outline", onPress: () => { expandedDecision = d.id; bump() } })
+              : null,
           isPending && d.recommendedOptionId && !isTest
             ? ui.button({ text: "按推荐继续", size: "small", variant: "primary", onPress: view.Handler(() => resolveDecision(d.id, "continue")) })
             : null,

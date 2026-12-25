@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.2.12
+
+### UI cleanup
+- Handled (resolved) decisions/tests are collapsed by default to a compact row (title, status badge, submitter/task meta, time) with `展开详情` / `收起`; no longer block the 待决策 page.
+- Resolved player tests no longer render their full test body or launch buttons unless expanded; state badge shows 已处理 / 已拒绝 / 已取消.
+- Pending cards keep their existing expanded behavior (pending tests expanded; other pending decisions expand options).
+
 ## 0.2.11
 
 ### Test launch & notification fixes
