@@ -1374,7 +1374,7 @@ test("human startStage creates a planning stage; rework returns to executing and
   }
 })
 
-test("archiving or leaving managed mode cancels the active stage", async () => {
+test("archiving, leaving managed mode or cancelling the run cancels the active stage", async () => {
   const t = await setup()
   try {
     const a = await stagedRoom(t)
@@ -1388,6 +1388,13 @@ test("archiving or leaving managed mode cancels the active stage", async () => {
     await t.service.deleteRoom(b.room.id)
     assert.equal(t.store.get("SELECT COUNT(*) AS c FROM stages WHERE room_id = ?", b.room.id)!.c, 0)
     assert.equal(t.store.get("SELECT COUNT(*) AS c FROM stage_checks WHERE room_id = ?", b.room.id)!.c, 0)
+
+    const c = await stagedRoom(t)
+    const task = await t.service.assignTask({ roomId: c.room.id, managerMemberId: c.manager.id, workerMemberId: c.workerA.id, objective: "open" })
+    t.service.cancelRun(c.run.id, "human")
+    assert.equal(t.service.getStage(c.stage.id).state, "cancelled")
+    assert.equal(t.service.getActiveStage(c.room.id), undefined)
+    assert.equal(t.service.getTask(task.task.id).state, "cancelled")
   } finally {
     t.cleanup()
   }
@@ -1490,6 +1497,7 @@ test("acceptance rework at the iteration cap raises the quota explicitly; replac
     )!
     assert.ok(Number(newManagerDeliveries.c) >= 1)
     assert.equal(t.adapter.delivered.at(-1)!.member.id, workerA.id)
+    assert.equal(t.service.getStage(stage.id).noProgressCount, 2, "changing Manager must not reset the stage no-progress counter")
   } finally {
     t.cleanup()
   }
@@ -1551,6 +1559,56 @@ test("stage planning binds pre-existing active tasks; mixed review+blocked route
     )
     // The unbound review task escapes the stage task list, so only the blocked stage task remains visible.
     assert.equal(t.service.getStageObligation(room.id).action, "HANDLE_BLOCKERS")
+  } finally {
+    t.cleanup()
+  }
+})
+
+test("autoPaused stage suppresses stall watchdog and task review; resume restores relay", async () => {
+  const t = await setup()
+  try {
+    const { room, manager, workerA, stage } = await stagedRoom(t)
+    const task = await t.service.assignTask({ roomId: room.id, managerMemberId: manager.id, workerMemberId: workerA.id, objective: "freeze" })
+    await t.service.reportTask({ taskId: task.task.id, workerMemberId: workerA.id, type: "completed", text: "done" })
+    t.store.run(
+      "UPDATE deliveries SET state = 'delivered', updated_at = ? WHERE member_id = ? AND state IN ('queued','admitted','unknown')",
+      1000,
+      manager.id,
+    )
+    t.store.run("UPDATE tasks SET updated_at = ? WHERE id = ?", 1000, task.task.id)
+    // Human paused automatic stage progression (as after acking a stage incident).
+    t.store.run("UPDATE stages SET auto_paused = 1 WHERE id = ?", stage.id)
+    // paused: reviewer and watchdog must both stay quiet
+    await assert.rejects(
+      () => t.service.reviewTask({ taskId: task.task.id, managerMemberId: manager.id, decision: "approve" }),
+      /stage_auto_paused/,
+    )
+    assert.equal(t.service.escalateStalledTasks(60000, 100000), 0)
+    // resume clears pause; the open review task is actionable and relayed again
+    const resumed = await t.service.resumeStage(room.id)
+    assert.equal(resumed.stage.autoPaused, false)
+    assert.equal(resumed.relayed, true)
+    assert.equal(resumed.action, "REVIEW_TASKS")
+    assert.equal(t.adapter.delivered.at(-1)!.member.id, manager.id)
+  } finally {
+    t.cleanup()
+  }
+})
+
+test("removing a Worker cancels their active stage task and re-arms the stage obligation", async () => {
+  const t = await setup()
+  try {
+    const { room, manager, workerA, workerB, stage } = await stagedRoom(t)
+    const task = await t.service.assignTask({ roomId: room.id, managerMemberId: manager.id, workerMemberId: workerA.id, objective: "orphan task" })
+    assert.equal(t.service.getTask(task.task.id).state, "assigned")
+    await t.service.removeMember(room.id, workerA.id)
+    assert.equal(t.service.getTask(task.task.id).state, "cancelled")
+    assert.equal(t.service.getStageObligation(room.id).action, "PLAN_NEXT_ITERATION")
+    assert.ok(t.service.getStage(stage.id).revision > 1)
+    // manager still can assign to the remaining worker
+    const next = await t.service.assignTask({ roomId: room.id, managerMemberId: manager.id, workerMemberId: workerB.id, objective: "replacement" })
+    assert.equal(next.task.stageId, stage.id)
+    assert.equal(t.service.getStageObligation(room.id).action, "WAIT_WORKERS")
   } finally {
     t.cleanup()
   }

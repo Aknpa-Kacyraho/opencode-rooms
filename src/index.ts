@@ -24,6 +24,7 @@ interface PluginContextLike {
     synthetic: (input: any) => Promise<any>
     interrupt?: (input: any) => Promise<any>
     list?: (input?: any) => Promise<any>
+    get?: (input?: any) => Promise<any>
     hook?: (name: string, callback: (event: any) => void | Promise<void>, options?: any) => Promise<unknown>
   }
   tool: { transform: (fn: (draft: ToolDraft) => void) => Promise<unknown> | unknown }
@@ -654,7 +655,7 @@ export default Plugin.define({
         },
         startRun: async (input: any) => {
           assertAdmin(input)
-          return service.startRun(
+          const run = service.startRun(
             input.roomId,
             input.objective ?? "",
             {
@@ -665,6 +666,8 @@ export default Plugin.define({
             },
             "human",
           )
+          void service.scheduleReconcile(input.roomId, "run_started").catch(() => {})
+          return run
         },
         pauseRun: async (input: any) => {
           assertAdmin(input)
@@ -833,6 +836,45 @@ export default Plugin.define({
       }
     }, 30000)
 
+    // Low-frequency fallback safety net: if an idle hook is missed (or the runtime does not
+    // deliver it), wake the Manager only when session.get confirms the session is NOT busy.
+    const isSessionBusy = async (sessionID: string): Promise<boolean | null> => {
+      try {
+        const get = (c.session as any).get
+        if (typeof get !== "function") return null
+        const info: any = await get.call(c.session, { sessionID })
+        const time = info?.time ?? info?.data?.time
+        if (!time) return null
+        if (time.busy == null) return false
+        if (time.idle == null) return true
+        return Number(time.busy) > Number(time.idle)
+      } catch {
+        return null
+      }
+    }
+    const actionable = new Set(["PLAN_STAGE", "PLAN_NEXT_ITERATION", "REVIEW_TASKS", "HANDLE_BLOCKERS", "TRIAGE_TASKS", "VERIFY_STAGE"])
+    const stageFallback = setInterval(() => {
+      void (async () => {
+        try {
+          for (const room of service.listRooms()) {
+            const stage = service.getActiveStage(room.id)
+            if (!stage || stage.autoPaused) continue
+            const manager = room.rootManagerMemberId
+              ? service.listMembers(room.id).find((m) => m.id === room.rootManagerMemberId)
+              : undefined
+            if (!manager) continue
+            const busy = await isSessionBusy(manager.agent.sessionId)
+            if (busy !== false) continue
+            const obligation = service.getStageObligation(room.id)
+            if (!actionable.has(obligation.action)) continue
+            await service.scheduleReconcile(room.id, "fallback_idle_scan")
+          }
+        } catch (error) {
+          console.error("[opencode-rooms] stage fallback scan failed:", error)
+        }
+      })()
+    }, 30000)
+
     // Restart recovery: re-evaluate rooms with an active stage once after plugin load.
     const startupTimer = setTimeout(() => {
       for (const room of service.listRooms()) {
@@ -847,6 +889,7 @@ export default Plugin.define({
 
     return () => {
       clearInterval(watchdog)
+      clearInterval(stageFallback)
       clearTimeout(startupTimer)
       controller.abort()
       service.dispose()

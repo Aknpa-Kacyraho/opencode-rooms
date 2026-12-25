@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.3.1
+
+### Stage lifecycle & liveness hardening
+- Stall watchdog now ignores stage tasks while the stage is `auto_paused` or `awaiting_acceptance`, and uses the stage's `updated_at` as the stale baseline so resuming a stage does not immediately re-trigger old blocked/review incidents.
+- `reportTask` only schedules stage reconciliation for substantive reports (`completed`, `blocked`, `decision_needed`, `critical_incident`); progress/checkpoint stay passive and still contribute to stats.
+- Low-frequency fallback safety net (every 30s): if an active stage has an actionable obligation and `session.get` confirms the Manager session is idle (`time.busy` not active), reconcile runs even if the idle hook was missed.
+- `cancelRun` now also cancels the active stage (previously an awaiting-acceptance stage could be left without its acceptance decision); `startRun` RPC triggers reconcile so a freshly started/replaced run can resume an active stage.
+- Removing a Worker cancels their in-flight tasks, bumps the owning stage state/revision and re-arms the Manager obligation instead of leaving the stage waiting on a departed Worker.
+- Replacing Manager no longer resets stage no-progress counters (prevents bypassing the no-progress guard; old pending relay deliveries are still cancelled).
+- Tests: 36 core tests (added autoPaused watchdog/review suppression, Worker removal re-arming, cancelRun stage cancellation and no-progress preservation across Manager replacement).
+
 ## 0.3.0
 
 ### Stage Orchestrator: goal -> tasks -> unified check -> human acceptance

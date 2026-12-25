@@ -701,6 +701,31 @@ export class RoomService {
     this.store.transaction(() => {
       this.store.run("UPDATE members SET left_at = ?, membership_epoch = membership_epoch + 1 WHERE id = ?", now, memberId)
       cancelled = this.cancelMemberDeliveries(memberId, now)
+      // Removing a member closes their in-flight tasks so a stage/room cannot wait on a departed Worker.
+      const orphaned = this.store.all(
+        "SELECT id, stage_id FROM tasks WHERE room_id = ? AND assigned_to_member_id = ? AND state IN ('assigned','running','blocked','waiting_decision','review')",
+        roomId,
+        memberId,
+      ) as Array<{ id: ID; stage_id: ID | null }>
+      if (orphaned.length > 0) {
+        this.store.run(
+          "UPDATE tasks SET state = 'cancelled', updated_at = ? WHERE room_id = ? AND assigned_to_member_id = ? AND state IN ('assigned','running','blocked','waiting_decision','review')",
+          now,
+          roomId,
+          memberId,
+        )
+        const stageIds = new Set<ID>(orphaned.map((t) => t.stage_id).filter((id): id is ID => !!id))
+        for (const sid of stageIds) {
+          const st = this.stageRecord(sid)
+          if (!st || !["executing", "reviewing", "verifying"].includes(st.state)) continue
+          const open = this.store.get(
+            "SELECT COUNT(*) AS c FROM tasks WHERE stage_id = ? AND state IN ('assigned','running','blocked','waiting_decision','review')",
+            sid,
+          ) as any
+          const nextStageState: StageState = Number(open?.c ?? 0) > 0 ? "executing" : "verifying"
+          this.bumpStageProgress(sid, now, { state: nextStageState })
+        }
+      }
       if (member.role === "manager") {
         const next = this.store.get(
           "SELECT id FROM members WHERE room_id = ? AND left_at IS NULL AND role = 'manager' ORDER BY joined_at LIMIT 1",
@@ -726,6 +751,7 @@ export class RoomService {
         this.audit(roomId, actor, "member.remove", { memberId })
       }
     })
+    void this.scheduleReconcile(roomId, "member_removed").catch(() => {})
     return { member: this.getMemberRow(memberId), cancelledDeliveries: cancelled }
   }
 
@@ -789,11 +815,7 @@ export class RoomService {
       this.audit(roomId, actor, "management.setManager", { from: prev, to: memberId, targetRole: target.role })
     })
     // New Manager takes over pending stage duties; old Manager deliveries were cancelled above.
-    this.store.run(
-      "UPDATE stages SET no_progress_count = 0, last_relay_fingerprint = NULL, updated_at = ? WHERE room_id = ? AND state NOT IN ('accepted','cancelled')",
-      this.now(),
-      roomId,
-    )
+    // Stage no-progress counters are intentionally NOT reset here (replacing Manager must not bypass the guard).
     void this.scheduleReconcile(roomId, "manager_changed").catch(() => {})
     return { room: this.getRoomRow(roomId), manager: this.getMemberRow(memberId) }
   }
@@ -928,6 +950,13 @@ export class RoomService {
       this.store.run("UPDATE deliveries SET state = 'cancelled', updated_at = ? WHERE room_id = ? AND state IN ('queued','admitted','unknown')", now, run.roomId)
       this.store.run("UPDATE tasks SET state = 'cancelled', updated_at = ? WHERE run_id = ? AND state NOT IN ('done','failed','cancelled')", now, runId)
       this.store.run("UPDATE decisions SET state = 'cancelled', resolved_at = ? WHERE run_id = ? AND state = 'pending'", now, runId)
+      // Cancelling the run also terminates any active stage; otherwise an awaiting-acceptance stage
+      // would be left without its acceptance decision and could never progress.
+      this.store.run(
+        "UPDATE stages SET state = 'cancelled', updated_at = ? WHERE room_id = ? AND state NOT IN ('accepted','cancelled')",
+        now,
+        run.roomId,
+      )
       this.audit(run.roomId, actor, "run.cancel", { runId })
     })
     return this.getRunRow(runId)
@@ -1527,7 +1556,9 @@ export class RoomService {
       })
       deliveries = sent.deliveries
     }
-    void this.scheduleReconcile(task.roomId, "task_report").catch(() => {})
+    if (["completed", "blocked", "decision_needed", "critical_incident"].includes(input.type)) {
+      void this.scheduleReconcile(task.roomId, "task_report").catch(() => {})
+    }
     return {
       report: this.mapReport(this.store.get("SELECT * FROM reports WHERE id = ?", reportId)),
       task: this.getTaskRow(task.id),
@@ -2459,12 +2490,15 @@ export class RoomService {
          FROM tasks t
          JOIN rooms r ON r.id = t.room_id
          JOIN runs rn ON rn.id = t.run_id AND rn.room_id = t.room_id
+         LEFT JOIN stages st ON st.id = t.stage_id
          LEFT JOIN members m ON m.id = t.assigned_to_member_id
          WHERE t.state IN ('blocked', 'review')
            AND t.updated_at <= ?
            AND r.archived_at IS NULL
            AND r.root_manager_member_id IS NOT NULL
-           AND rn.state = 'running'`,
+           AND rn.state = 'running'
+           AND (t.stage_id IS NULL OR (COALESCE(st.auto_paused, 0) = 0 AND COALESCE(st.state, '') != 'awaiting_acceptance' AND COALESCE(st.updated_at, 0) <= ?))`,
+        cutoff,
         cutoff,
       ) as Array<Record<string, any>>
       for (const row of rows) {
