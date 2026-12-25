@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.3.5
+
+### Remove auto-wake budget pause (button is now a pure on/off switch)
+- Auto wakes are no longer capped by `maxAutoWakes` and never enter `budget_exhausted` or create a 「自动唤醒预算耗尽」 decision. `reservedWakes` no longer reserves a worker slot from the auto-wake budget.
+- Room header 自动唤醒 button is now a simple on/off switch: running → click pauses; paused → click resumes; no run → click starts; no 「预算暂停 / 追加额度」 path in the GUI.
+- Existing `budget_exhausted` runs are revived to `running` on plugin load and pending 「自动唤醒预算耗尽」 incidents are cancelled; existing pending decision `add` resolution and `addBudget` RPC remain as compatibility no-ops for legacy data.
+- Kept anti-loop guards: stage no-progress (2 relays), stage iteration cap, chain depth/chain wakes, review rounds, per-worker active task, and room concurrency (default 12).
+- Tests: 37 core tests (no-budget test replaced with unlimited wake + pause/resume; concurrency-limit test; legacy budget_exhausted migration test).
+
 ## 0.3.4
 
 ### Raise concurrency & auto-wake limits for multi-worker rooms

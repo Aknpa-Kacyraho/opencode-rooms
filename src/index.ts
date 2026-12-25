@@ -229,7 +229,7 @@ export default Plugin.define({
 
       add(
         "task_assign",
-        "Manager only: assign a scoped task to a direct worker. This wakes the worker once (subject to the run budget).",
+        "Manager only: assign a scoped task to a direct worker. This wakes the worker once (subject to concurrency and chain limits; no auto-wake budget cap).",
         {
           type: "object",
           properties: {
@@ -261,7 +261,7 @@ export default Plugin.define({
 
       add(
         "task_report",
-        "Worker only: report progress, completion, a blocker, or a decision need on your assigned task. Progress/checkpoint reports never wake the manager; blocked/decision_needed wake the manager (subject to budget). Do not send acknowledgements.",
+        "Worker only: report progress, completion, a blocker, or a decision need on your assigned task. Progress/checkpoint reports never wake the manager; blocked/decision_needed wake the manager (subject to concurrency/chain limits, no auto-wake budget cap). Do not send acknowledgements.",
         {
           type: "object",
           properties: {

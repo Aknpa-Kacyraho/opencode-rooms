@@ -97,50 +97,29 @@ test("flat room: only targeted members are woken; agent cannot @all", async () =
   }
 })
 
-test("work run budget: reserved wake, exhaustion, and continue never resets budget", async () => {
+test("auto-wake has no budget pause: legacy maxAutoWakes never blocks, pause/resume always works", async () => {
   const t = await setup()
   try {
-    const { room, manager, workerA, workerB } = await managedRoom(t.service)
-    // shrink budgets for a deterministic test
+    const { room, manager, workerA } = await managedRoom(t.service)
     const run = t.service.getActiveRun(room.id)!
-    t.store.run("UPDATE runs SET max_auto_wakes = 3, reserved_wakes = 1, max_chain_wakes = 10 WHERE id = ?", run.id)
-
-    await t.service.assignTask({ roomId: room.id, managerMemberId: manager.id, workerMemberId: workerA.id, objective: "draw tree", completionMode: "passive" })
-    assert.equal(t.service.getActiveRun(room.id)!.usedWakes, 1)
-    await assert.rejects(
-      () => t.service.assignTask({ roomId: room.id, managerMemberId: manager.id, workerMemberId: workerA.id, objective: "second" }),
-      /worker_busy/,
-    )
-    const task2 = await t.service.assignTask({ roomId: room.id, managerMemberId: manager.id, workerMemberId: workerB.id, objective: "tune sound" })
-    assert.equal(t.service.getActiveRun(room.id)!.usedWakes, 2)
-
-    // Only the reserved manager wake remains: further worker assignment is skipped.
-    const tasks = t.service.listTasks(room.id)
-    const taskA = tasks.find((x) => x.assignedToMemberId === workerA.id)!
-    await t.service.reportTask({ taskId: taskA.id, workerMemberId: workerA.id, type: "completed", text: "done" })
-    // complete taskA to free workerA, then try assigning again
-    t.store.run("UPDATE tasks SET state = 'done' WHERE id = ?", taskA.id)
-    await assert.rejects(
-      () => t.service.assignTask({ roomId: room.id, managerMemberId: manager.id, workerMemberId: workerA.id, objective: "third" }),
-      /wake_failed.*budget_reserved_for_manager/,
-    )
-    assert.equal(t.service.listTasks(room.id).find((x) => x.objective === "third")?.state, "cancelled")
-    assert.equal(t.service.getActiveRun(room.id)!.usedWakes, 2)
-
-    // Manager's own wake still works using the reserved slot.
-    const managerWake = await t.service.sendMessage({ roomId: room.id, senderKind: "member", senderMemberId: workerB.id, text: "blocked", targets: [manager.id] })
-    assert.equal(managerWake.deliveries.queued, 1)
-    assert.equal(t.service.getActiveRun(room.id)!.usedWakes, 3)
-    assert.equal(t.service.getActiveRun(room.id)!.state, "budget_exhausted")
-
-    assert.throws(() => t.service.resumeRun(run.id), /budget_exhausted/)
-    t.service.addBudget(run.id, 2)
-    assert.equal(t.service.getRun(run.id).state, "running")
+    // Emulate a legacy low budget value; it must no longer cap or pause auto wakes.
+    t.store.run("UPDATE runs SET max_auto_wakes = 1, reserved_wakes = 0, max_chain_wakes = 10 WHERE id = ?", run.id)
+    for (let i = 0; i < 5; i++) {
+      const sent = await t.service.sendMessage({
+        roomId: room.id,
+        senderKind: "member",
+        senderMemberId: manager.id,
+        text: `ping ${i}`,
+        targets: [workerA.id],
+      })
+      assert.equal(sent.deliveries.queued, 1)
+    }
+    const active = t.service.getActiveRun(room.id)!
+    assert.equal(active.state, "running")
+    assert.equal(active.usedWakes, 5)
+    assert.equal(t.service.listDecisions({ roomId: room.id, state: "pending" }).some((d) => d.title === "自动唤醒预算耗尽"), false)
     t.service.pauseRun(run.id)
-    const resumed = t.service.resumeRun(run.id)
-    assert.equal(resumed.usedWakes, 3)
-    assert.equal(resumed.maxAutoWakes, 5)
-    void task2
+    assert.equal(t.service.resumeRun(run.id).state, "running")
   } finally {
     t.cleanup()
   }
@@ -246,7 +225,7 @@ test("managed room: task reports wake manager only when needed; decisions pause 
   }
 })
 
-test("decision resolution still wakes manager after auto budget is exhausted", async () => {
+test("decision resolution wakes manager even with legacy low max_auto_wakes", async () => {
   const t = await setup()
   try {
     const { room, manager, workerA } = await managedRoom(t.service)
@@ -255,7 +234,7 @@ test("decision resolution still wakes manager after auto budget is exhausted", a
     await t.service.assignTask({ roomId: room.id, managerMemberId: manager.id, workerMemberId: workerA.id, objective: "x" })
     await t.service.reportTask({ taskId: t.service.listTasks(room.id)[0].id, workerMemberId: workerA.id, type: "blocked", text: "stuck" })
     assert.equal(t.service.getActiveRun(room.id)!.usedWakes, 2)
-    assert.equal(t.service.getActiveRun(room.id)!.state, "budget_exhausted")
+    assert.equal(t.service.getActiveRun(room.id)!.state, "running")
     const decision = await t.service.requestDecision({
       roomId: room.id,
       managerMemberId: manager.id,
@@ -476,12 +455,12 @@ test("paused room: resolving a decision wakes the manager but does not resume au
   }
 })
 
-test("concurrent assignments competing for the last auto wake: only one is queued", async () => {
+test("concurrent assignments competing for the concurrency limit: only one is queued", async () => {
   const t = await setup()
   try {
     const { room, manager, workerA, workerB } = await managedRoom(t.service)
     const run = t.service.getActiveRun(room.id)!
-    t.store.run("UPDATE runs SET max_auto_wakes = 1, reserved_wakes = 0, max_chain_wakes = 10 WHERE id = ?", run.id)
+    t.store.run("UPDATE runs SET max_concurrent_wakes = 1, max_chain_wakes = 10 WHERE id = ?", run.id)
     const results = await Promise.allSettled([
       t.service.assignTask({ roomId: room.id, managerMemberId: manager.id, workerMemberId: workerA.id, objective: "A" }),
       t.service.assignTask({ roomId: room.id, managerMemberId: manager.id, workerMemberId: workerB.id, objective: "B" }),
@@ -491,7 +470,7 @@ test("concurrent assignments competing for the last auto wake: only one is queue
     assert.equal(fulfilled.length, 1)
     assert.equal(rejected.length, 1)
     assert.equal(fulfilled[0].value.deliveries.queued, 1)
-    assert.match(String((rejected[0] as PromiseRejectedResult).reason), /budget_exhausted|run_not_running/)
+    assert.match(String((rejected[0] as PromiseRejectedResult).reason), /concurrency_limit/)
     assert.equal(t.adapter.delivered.length, 1)
     assert.equal(t.service.getActiveRun(room.id)!.usedWakes, 1)
   } finally {
@@ -818,29 +797,34 @@ test("stalled watchdog waits for pending/recent Manager deliveries before firing
   }
 })
 
-test("budget exhaustion creates an actionable incident; resolving 'add' resumes the run", async () => {
-  const t = await setup()
+test("legacy budget_exhausted runs and pending budget incidents are revived/cleared on store reopen", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "opencode-rooms-budget-"))
   try {
-    const { room, run, manager, workerA } = await managedRoom(t.service)
-    t.store.run("UPDATE runs SET max_auto_wakes = 1, reserved_wakes = 0 WHERE id = ?", run.id)
-    await t.service.assignTask({ roomId: room.id, managerMemberId: manager.id, workerMemberId: workerA.id, objective: "exhaust" })
-    assert.equal(t.service.getActiveRun(room.id)!.state, "budget_exhausted")
-    const budget = t.service
-      .listDecisions({ roomId: room.id, state: "pending" })
-      .find((d) => d.title === "自动唤醒预算耗尽")
-    assert.ok(budget, "expected a pending budget-exhausted incident")
-    assert.equal(budget!.category, "incident")
-    assert.equal(budget!.recommendedOptionId, "add")
-    assert.equal(budget!.options.map((o) => o.id).join(","), "add,ack")
-    const before = t.adapter.delivered.length
-    const res = await t.service.resolveDecision({ decisionId: budget!.id, kind: "continue", idempotencyKey: "budget-add-1" })
-    assert.equal(res.decision.state, "approved")
-    assert.equal(t.service.getActiveRun(room.id)!.state, "running")
-    assert.equal(t.service.getActiveRun(room.id)!.maxAutoWakes, 1 + 50)
-    assert.equal(t.adapter.delivered.at(-1)!.member.id, manager.id)
-    assert.ok(t.adapter.delivered.length > before)
+    const store = await RoomStore.open(join(dir, "rooms.sqlite"))
+    const service = new RoomService(store, new FakeAdapter(), { artifactsDir: join(dir, "artifacts") })
+    const room = await service.createRoom({ name: "legacy", mode: "managed" })
+    const manager = await service.addMember(room.id, { runtime: "opencode", sessionId: "ses_legacy_m" }, { role: "manager", name: "m" })
+    const run = service.startRun(room.id, "legacy run")
+    store.run("UPDATE runs SET state = 'budget_exhausted', max_auto_wakes = 8, reserved_wakes = 1 WHERE id = ?", run.id)
+    store.run(
+      `INSERT INTO decisions (id, room_id, run_id, source_member_id, submitted_by_manager_id, task_ids, category, title, summary, reason_for_escalation, impact_if_deferred, options, recommended_option_id, blocking_scope, state, revision, created_at)
+       VALUES (?, ?, ?, ?, ?, '[]', 'incident', '自动唤醒预算耗尽', '', '', '', '[]', 'add', 'none', 'pending', 1, 1000)`,
+      "dec_legacy_budget",
+      room.id,
+      run.id,
+      manager.id,
+      manager.id,
+    )
+    store.close()
+    const store2 = await RoomStore.open(join(dir, "rooms.sqlite"))
+    const runRow = store2.get("SELECT state, max_auto_wakes FROM runs WHERE id = ?", run.id) as any
+    assert.equal(runRow.state, "running")
+    assert.equal(runRow.max_auto_wakes, 30)
+    const dec = store2.get("SELECT state FROM decisions WHERE id = ?", "dec_legacy_budget") as any
+    assert.equal(dec.state, "cancelled")
+    store2.close()
   } finally {
-    t.cleanup()
+    rmSync(dir, { recursive: true, force: true })
   }
 })
 

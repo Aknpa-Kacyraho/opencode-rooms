@@ -1510,27 +1510,23 @@ export default plugin.defineWindow((ctx: Any) => {
     const directories = Array.from(
       new Set((state?.members ?? []).map((m: Any) => m.agent?.directory).filter((d: Any) => typeof d === "string" && d.length > 0) as string[]),
     )
-    const autoOn = run?.state === "running"
+    const autoOn = run?.state === "running" || run?.state === "budget_exhausted"
     const waiting = run?.state === "waiting_decision"
-    const autoLabel = !run ? "自动唤醒：关" : autoOn ? "自动唤醒：开" : waiting ? "待你决策" : run.state === "budget_exhausted" ? "自动唤醒：预算暂停" : "自动唤醒：关"
+    const autoLabel = !run ? "自动唤醒：关" : autoOn ? "自动唤醒：开" : waiting ? "待你决策" : "自动唤醒：关"
     const autoHelp = !run
       ? "开启自动唤醒（开始本轮运行）"
       : autoOn
         ? "关闭自动唤醒（暂停新的自动唤醒和任务指派）"
         : waiting
           ? "请先在「待决策」页处理待决事项"
-          : run.state === "budget_exhausted"
-            ? "自动唤醒额度已用完，点击追加额度并恢复"
-            : "开启自动唤醒（恢复运行）"
+          : "开启自动唤醒（恢复运行）"
     const autoPress = !run
       ? () => startRun()
       : autoOn
         ? () => controlRun("pauseRun", { emergency: false })
         : waiting
           ? undefined
-          : run.state === "budget_exhausted"
-            ? () => controlRun("addBudget", { extraWakes: 50 })
-            : () => controlRun("resumeRun")
+          : () => controlRun("resumeRun")
     return ui.col({ w: "full", gap: 6, px: 4 }, [
       ui.row({ w: "full", gap: 8, align: "center" }, [
         ui.text(room.name, { size: 15, weight: "semibold", grow: 1, truncate: true }),

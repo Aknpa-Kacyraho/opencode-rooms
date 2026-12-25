@@ -906,9 +906,6 @@ export class RoomService {
   resumeRun(runId: ID, actor = "human"): WorkRun {
     const run = this.getRunRow(runId)
     if (run.state === "cancelled" || run.state === "completed") throw new RoomError("run_closed", `Run is already ${run.state}`)
-    if (run.state === "budget_exhausted" || run.usedWakes >= run.maxAutoWakes) {
-      throw new RoomError("budget_exhausted", "Add budget before resuming; continuing never resets budget")
-    }
     const pending = this.store.get("SELECT COUNT(*) AS c FROM decisions WHERE run_id = ? AND state = 'pending'", runId) as any
     if (run.state === "waiting_decision" || Number(pending?.c ?? 0) > 0) {
       throw new RoomError("pending_decisions", "Resolve pending human decisions before resuming")
@@ -1020,57 +1017,6 @@ export class RoomService {
     return Number(row?.wake_count ?? 0)
   }
 
-  /**
-   * When a managed run first hits budget_exhausted, immediately create ONE actionable
-   * human incident instead of waiting for the stall watchdog (which only watches running runs).
-   * Returns true when a new decision was inserted. Must run inside a transaction.
-   */
-  private ensureBudgetExhaustedIncident(runId: ID, now: number): boolean {
-    const run = this.getRunRow(runId)
-    const room = this.getRoomRow(run.roomId)
-    if (room.mode !== "managed" || !room.rootManagerMemberId) return false
-    const manager = this.store.get(
-      "SELECT id FROM members WHERE id = ? AND room_id = ? AND left_at IS NULL AND role = 'manager'",
-      room.rootManagerMemberId,
-      run.roomId,
-    ) as { id?: ID } | undefined
-    if (!manager?.id) return false
-    const existing = this.store.get(
-      "SELECT id FROM decisions WHERE room_id = ? AND run_id = ? AND state = 'pending' AND category = 'incident' AND title = ? LIMIT 1",
-      run.roomId,
-      runId,
-      BUDGET_EXHAUSTED_TITLE,
-    )
-    if (existing) return false
-    const id = this.id("dec")
-    const options: DecisionOption[] = [
-      {
-        id: "add",
-        label: `追加 ${BUDGET_EXHAUSTED_EXTRA_WAKES} 次并继续`,
-        description: `增加 ${BUDGET_EXHAUSTED_EXTRA_WAKES} 次自动唤醒预算，并唤醒 Manager 继续推进`,
-        recommended: true,
-      },
-      { id: "ack", label: "先停在这里", description: "保持暂停，不唤醒任何人" },
-    ]
-    this.store.run(
-      `INSERT INTO decisions (id, room_id, run_id, source_member_id, submitted_by_manager_id, task_ids, category, title, summary, reason_for_escalation, impact_if_deferred, options, recommended_option_id, blocking_scope, state, revision, created_at, resolved_at, test_payload)
-       VALUES (?, ?, ?, ?, ?, '[]', 'incident', ?, ?, ?, ?, ?, 'add', 'none', 'pending', 1, ?, NULL, NULL)`,
-      id,
-      run.roomId,
-      runId,
-      manager.id,
-      manager.id,
-      BUDGET_EXHAUSTED_TITLE,
-      `本轮自动唤醒预算（${run.maxAutoWakes} 次）已用完，Manager 无法继续自动推进。`,
-      "自动推进触发预算上限",
-      "房间会自动停止，直到追加预算或人工介入",
-      JSON.stringify(options),
-      now,
-    )
-    this.audit(run.roomId, "system", "run.budgetExhausted", { runId, decisionId: id })
-    return true
-  }
-
   private reserveWake(roomId: ID, member: RoomMember, chainId: ID, depth: number, humanOrigin: string | null = null): { ok: true; run: WorkRun | null; deliveryId: ID } | { ok: false; reason: string } {
     const now = this.now()
     if (humanOrigin) {
@@ -1093,14 +1039,9 @@ export class RoomService {
     }
     const run = this.ensureRun(roomId)
     if (run.state === "paused" || run.state === "cancelled" || run.state === "completed" || run.state === "waiting_decision") return { ok: false, reason: `run_${run.state}` }
-    if (run.state === "budget_exhausted") return { ok: false, reason: "budget_exhausted" }
     if (depth > run.maxChainDepth) return { ok: false, reason: "chain_depth_exceeded" }
     const chainUsed = this.countChainWakes(roomId, chainId)
     if (chainUsed >= run.maxChainWakes) return { ok: false, reason: "chain_budget_exhausted" }
-    const isManager = member.role === "manager"
-    const workerLimit = run.maxAutoWakes - run.reservedWakes
-    if (run.usedWakes >= run.maxAutoWakes) return { ok: false, reason: "budget_exhausted" }
-    if (!isManager && run.usedWakes >= workerLimit) return { ok: false, reason: "budget_reserved_for_manager" }
     const pending = this.store.get(
       "SELECT COUNT(*) AS c FROM deliveries WHERE member_id = ? AND state IN ('queued','admitted','unknown')",
       member.id,
@@ -1132,14 +1073,6 @@ export class RoomService {
       chainId,
       roomId,
     )
-    if (this.getRunRow(run.id).usedWakes >= run.maxAutoWakes) {
-      const exhausted = this.store.run(
-        "UPDATE runs SET state = 'budget_exhausted', updated_at = ? WHERE id = ? AND state != 'budget_exhausted'",
-        now,
-        run.id,
-      ).changes
-      if (exhausted > 0) this.ensureBudgetExhaustedIncident(run.id, now)
-    }
     return { ok: true, run: this.getRunRow(run.id), deliveryId }
   }
 

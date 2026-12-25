@@ -285,10 +285,14 @@ export class RoomStore {
     // v0.3.4: raise the old overly strict default concurrency (2) and auto-wake budget (8)
     // on existing active runs so a Manager can dispatch work to all Workers at once.
     db.exec(`
+      UPDATE runs SET state = 'running' WHERE state = 'budget_exhausted';
       UPDATE runs SET max_concurrent_wakes = 12
       WHERE max_concurrent_wakes = 2 AND state IN ('running','paused','waiting_decision');
       UPDATE runs SET max_auto_wakes = 30
       WHERE max_auto_wakes = 8 AND state IN ('running','paused','waiting_decision');
+      -- v0.3.5: auto-wake budget pause is removed; clear stale budget alerts.
+      UPDATE decisions SET state = 'cancelled', resolved_at = COALESCE(resolved_at, created_at)
+      WHERE state = 'pending' AND category = 'incident' AND title = '自动唤醒预算耗尽';
     `)
     db.exec("CREATE INDEX IF NOT EXISTS idx_tasks_stage ON tasks(stage_id, iteration)")
     return store
