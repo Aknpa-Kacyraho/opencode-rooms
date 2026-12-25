@@ -2664,6 +2664,9 @@ export class RoomService {
     } else if (input.kind === "new_instruction") {
       if (!input.instruction?.trim()) throw new RoomError("instruction_required", "instruction is required for new_instruction")
     }
+    if (selected && !decision.options.some((o) => o.id === selected)) {
+      throw new RoomError("invalid_option", "selectedOptionId must match an option")
+    }
     let stageAcceptanceAction: "accept" | "rework" | null = null
     if (decision.category === "stage_acceptance") {
       const stage = decision.stageId ? this.stageRecord(decision.stageId) : undefined
@@ -2997,7 +3000,10 @@ export class RoomService {
       messages: this.listMessages(roomId, { limit: 200 }),
       run,
       tasks: this.listTasks(roomId, run?.id),
-      decisions: this.listDecisions({ roomId }),
+      decisions: this.listDecisions({ roomId }).map((decision) => ({
+        ...decision,
+        resolution: this.getResolutionForRequest(decision.id) ?? null,
+      })),
       deliveries: this.listDeliveries(roomId).slice(0, 100),
       stage,
       stageChecks: stage ? this.listStageChecks(stage.id) : [],

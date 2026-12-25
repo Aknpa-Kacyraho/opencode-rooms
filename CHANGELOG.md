@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.3.7
+
+### Decision suggestions & handled-choice visibility
+- Problem choices in decision cards (player_test 「有问题」, stage acceptance 「要求继续修改」, reject, and problem-labeled options) now open an inline suggestion input before submitting; the text is stored as the resolution instruction (`new_instruction` keeps the selected option). Empty text submits the option normally; 「拒绝」 supports optional explanation.
+- Handled decisions now always show `你的选择：<option label>` (and `你的建议：<instruction>` when present), even when collapsed; expanded options highlight the selected option with a 「你的选择」 badge. Stage acceptance rework now shows 「要求修改」 instead of 「已验收」.
+- `getRoomState` includes each decision's resolution; `resolveDecision` validates `selectedOptionId` for `new_instruction` resolutions.
+- Tests: 38 core tests (added selection + instruction persistence and room-state resolution exposure).
+
 ## 0.3.6
 
 ### Raise per-session pending delivery default for multi-worker reports

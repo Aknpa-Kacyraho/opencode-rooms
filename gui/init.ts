@@ -93,6 +93,7 @@ export default plugin.defineWindow((ctx: Any) => {
   const roomNameEditor = ctx.CreateEditor("")
   const roomSearchEditor = ctx.CreateEditor("")
   const messageEditor = ctx.CreateEditor("")
+  const decisionNoteEditor = ctx.CreateEditor("")
 
   let overview: Any = { rooms: [], pendingDecisions: [], activeRuns: [] }
   let state: Any = null
@@ -103,6 +104,7 @@ export default plugin.defineWindow((ctx: Any) => {
   let lastError = ""
   let busy = false
   let expandedDecision = ""
+  let decisionNoteKey = ""
   let passiveNote = false
   let lastSig = ""
   let atBottom = true
@@ -494,19 +496,24 @@ export default plugin.defineWindow((ctx: Any) => {
     }
   }
 
-  async function resolveDecision(decisionId: string, kind: string, optionId?: string) {
-    if (busy) return
+  async function resolveDecision(decisionId: string, kind: string, optionId?: string, instruction?: string): Promise<Any> {
+    if (busy) return null
     busy = true
     bump()
+    let res: Any = null
     try {
-      const res = await rpc("resolveDecision", {
+      const payload: Any = {
         decisionId,
         kind,
         selectedOptionId: optionId,
         idempotencyKey: stamp(),
-      })
+      }
+      if (instruction && instruction.trim()) payload.instruction = instruction.trim()
+      res = await rpc("resolveDecision", payload)
       if (res) {
         lastError = ""
+        decisionNoteKey = ""
+        decisionNoteEditor.SetText("")
         const pty = testTerminals[decisionId]
         if (pty) {
           try {
@@ -521,6 +528,24 @@ export default plugin.defineWindow((ctx: Any) => {
     } finally {
       busy = false
       bump()
+    }
+    return res
+  }
+
+  function openDecisionNote(key: string) {
+    decisionNoteKey = key
+    decisionNoteEditor.SetText("")
+    bump()
+  }
+
+  async function submitDecisionNote(decisionId: string, kind: string, optionId?: string) {
+    const text = decisionNoteEditor.Text().trim()
+    if (kind === "reject") {
+      await resolveDecision(decisionId, "reject", undefined, text || undefined)
+    } else if (text) {
+      await resolveDecision(decisionId, "new_instruction", optionId, text)
+    } else if (optionId) {
+      await resolveDecision(decisionId, "select_option", optionId)
     }
   }
 
@@ -1272,6 +1297,63 @@ export default plugin.defineWindow((ctx: Any) => {
     const resolved = decisions.filter((d: Any) => d.state !== "pending")
     const stage = state?.stage
     const lastCheck = (state?.stageChecks ?? [])[0] ?? null
+    const optionNeedsNote = (d: Any, o: Any) => {
+      if (o.id === d.recommendedOptionId || o.recommended) return false
+      const id = String(o.id ?? "").toLowerCase()
+      const label = String(o.label ?? "")
+      if (/^(fail|rework|reject|decline|deny|no)$/.test(id)) return true
+      if (d.category === "stage_acceptance" && id === "rework") return true
+      if (d.category === "player_test" && id === "fail") return true
+      return /有问题|不通过|失败|拒绝|驳回|修改后|继续修改|重新修改/.test(label)
+    }
+    const noteInput = (d: Any, kind: string, optionId?: string) =>
+      ui.col(
+        {
+          key: `note-${d.id}-${optionId ?? "reject"}`,
+          w: "full",
+          gap: 4,
+          px: 8,
+          py: 6,
+          radius: 6,
+          fill: "surface-2",
+          border: "border-weak",
+          borderWidth: 1,
+        },
+        [
+          ui.text(kind === "reject" ? "拒绝说明 / 建议（可选）" : "你的建议 / 问题说明（可选）", { size: 11, color: "text-weak" }),
+          ui.field({
+            key: `dec-note-${d.id}-${optionId ?? "reject"}`,
+            editor: decisionNoteEditor,
+            placeholder: "写下你希望怎么改、哪里有问题……",
+            multiline: true,
+            w: "full",
+            onSubmit: view.Handler(() => {
+              void submitDecisionNote(d.id, kind, optionId)
+            }),
+          }),
+          ui.row({ gap: 6, align: "center", w: "full" }, [
+            ui.button({
+              key: `note-cancel-${d.id}-${optionId ?? "reject"}`,
+              text: "取消",
+              size: "small",
+              variant: "ghost",
+              onPress: () => {
+                decisionNoteKey = ""
+                bump()
+              },
+            }),
+            ui.spacer(),
+            ui.button({
+              key: `note-submit-${d.id}-${optionId ?? "reject"}`,
+              text: kind === "reject" ? "确认拒绝" : "提交建议",
+              size: "small",
+              variant: "primary",
+              disabled: busy,
+              onPress: view.Handler(() => submitDecisionNote(d.id, kind, optionId)),
+            }),
+          ]),
+        ],
+      )
     const stageLabel = (s: string) =>
       s === "planning" ? "阶段规划中"
         : s === "executing" ? "阶段执行中"
@@ -1353,6 +1435,24 @@ export default plugin.defineWindow((ctx: Any) => {
       const expanded = isPending ? expandedDecision === d.id || isTest || isStageAcceptance : expandedDecision === d.id
       const launch = test?.launch
       const terminal = testTerminals[d.id]
+      const resolution = d.resolution ?? null
+      const options = d.options ?? []
+      const selectedOption = resolution?.selectedOptionId
+        ? options.find((o: Any) => o.id === resolution.selectedOptionId)
+        : null
+      const choiceText = !isPending
+        ? d.state === "cancelled"
+          ? "已取消（未选择）"
+          : selectedOption?.label ??
+            (resolution?.kind === "reject"
+              ? "拒绝"
+              : resolution?.kind === "new_instruction"
+                ? "新指示"
+                : d.state === "approved"
+                  ? "同意"
+                  : "已拒绝")
+        : ""
+      const stageRework = isStageAcceptance && (selectedOption?.id === "rework" || d.state === "rejected")
 
       const testBody = test
         ? ui.col({ w: "full", gap: 5 }, [
@@ -1422,17 +1522,21 @@ export default plugin.defineWindow((ctx: Any) => {
                 : isTest
                   ? "待玩家测试"
                   : "待决策"
-              : d.state === "approved"
-                ? isStageAcceptance
-                  ? "已验收"
-                  : "已处理"
-                : d.state === "rejected"
-                  ? isStageAcceptance
-                    ? "要求修改"
-                    : "已拒绝"
-                  : d.state === "cancelled"
-                    ? "已取消"
-                    : d.state,
+              : isStageAcceptance
+                ? stageRework
+                  ? "要求修改"
+                  : d.state === "approved"
+                    ? "已验收"
+                    : d.state === "cancelled"
+                      ? "已取消"
+                      : d.state
+                : d.state === "approved"
+                  ? "已处理"
+                  : d.state === "rejected"
+                    ? "已拒绝"
+                    : d.state === "cancelled"
+                      ? "已取消"
+                      : d.state,
             variant: isPending ? "warning" : "neutral",
           }),
           ui.badge({ text: isStageAcceptance ? "阶段验收" : isTest ? "玩家测试" : d.category, variant: "subtle" }),
@@ -1441,6 +1545,14 @@ export default plugin.defineWindow((ctx: Any) => {
           `由 ${nameOf(d.submittedByManagerId)} 提交${(d.taskIds ?? []).length ? ` · 关联 ${d.taskIds.length} 个任务` : ""}${d.blockingScope === "room" ? " · 阻塞房间调度" : ""}`,
           { size: 11, color: "text-weak" },
         ),
+        !isPending
+          ? ui.col({ w: "full", gap: 2 }, [
+              ui.text(`你的选择：${choiceText}`, { size: 12, weight: "semibold", color: "text-base", wrap: true }),
+              resolution?.instruction
+                ? ui.text(`你的建议：${resolution.instruction}`, { size: 11, color: "text-base", wrap: true })
+                : null,
+            ])
+          : null,
         expanded
           ? isTest && test
             ? testBody
@@ -1451,25 +1563,53 @@ export default plugin.defineWindow((ctx: Any) => {
               ])
           : null,
         expanded
-          ? ui.col({ gap: 6, w: "full" }, (d.options ?? []).map((o: Any) => {
+          ? ui.col({ gap: 6, w: "full" }, options.map((o: Any) => {
               const rec = o.id === d.recommendedOptionId || o.recommended
-              return ui.row({ key: `opt-${d.id}-${o.id}`, w: "full", gap: 8, align: "center", px: 8, py: 6, radius: 6, fill: "surface-2" }, [
-                ui.col({ gap: 2, grow: 1 }, [
-                  ui.row({ gap: 6, align: "center" }, [
-                    ui.text(o.label, { size: 12, weight: "semibold" }),
-                    rec ? ui.badge({ text: isTest ? "推荐" : "Manager 推荐", variant: "success" }) : null,
+              const picked = !isPending && resolution?.selectedOptionId === o.id
+              const needsNote = isPending && optionNeedsNote(d, o)
+              const noteKey = `${d.id}:${o.id}`
+              const row = ui.row(
+                {
+                  key: `opt-${d.id}-${o.id}`,
+                  w: "full",
+                  gap: 8,
+                  align: "center",
+                  px: 8,
+                  py: 6,
+                  radius: 6,
+                  fill: picked ? "accent-subtle" : "surface-2",
+                  border: picked ? "accent" : "border-weak",
+                  borderWidth: 1,
+                },
+                [
+                  ui.col({ gap: 2, grow: 1 }, [
+                    ui.row({ gap: 6, align: "center" }, [
+                      ui.text(o.label, { size: 12, weight: "semibold" }),
+                      rec ? ui.badge({ text: isTest ? "推荐" : "Manager 推荐", variant: "success" }) : null,
+                      picked ? ui.badge({ text: "你的选择", variant: "accent" }) : null,
+                    ]),
+                    ui.text(o.description, { size: 11, color: "text-weak", wrap: true }),
                   ]),
-                  ui.text(o.description, { size: 11, color: "text-weak", wrap: true }),
-                ]),
-                isPending
-                  ? ui.button({
-                      text: isTest ? "确定" : "选这个",
-                      size: "small",
-                      variant: rec ? "primary" : "outline",
-                      onPress: view.Handler(() => resolveDecision(d.id, "select_option", o.id)),
-                    })
-                  : null,
-              ])
+                  isPending
+                    ? ui.button({
+                        key: `opt-btn-${d.id}-${o.id}`,
+                        text: needsNote ? "填写建议" : isTest ? "确定" : "选这个",
+                        size: "small",
+                        variant: rec ? "primary" : "outline",
+                        onPress: view.Handler(() => {
+                          if (needsNote) {
+                            openDecisionNote(noteKey)
+                            return
+                          }
+                          void resolveDecision(d.id, "select_option", o.id)
+                        }),
+                      })
+                    : null,
+                ],
+              )
+              return decisionNoteKey === noteKey
+                ? ui.col({ key: `optwrap-${d.id}-${o.id}`, w: "full", gap: 4 }, [row, noteInput(d, "select_option", o.id)])
+                : row
             }))
           : null,
         ui.row({ gap: 6, align: "center", w: "full" }, [
@@ -1487,11 +1627,17 @@ export default plugin.defineWindow((ctx: Any) => {
             ? ui.button({ text: isStageAcceptance ? "按推荐验收" : "按推荐继续", size: "small", variant: "primary", onPress: view.Handler(() => resolveDecision(d.id, "continue")) })
             : null,
           isPending && !isTest && !isStageAcceptance
-            ? ui.button({ text: "拒绝", size: "small", variant: "ghost", onPress: view.Handler(() => resolveDecision(d.id, "reject")) })
+            ? ui.button({
+                text: "拒绝",
+                size: "small",
+                variant: "outline",
+                onPress: () => openDecisionNote(`${d.id}:__reject__`),
+              })
             : null,
           ui.spacer(),
           ui.text(d.createdAt ? new Date(d.createdAt).toLocaleString("zh-CN") : "", { size: 10, color: "text-weak" }),
         ]),
+        isPending && decisionNoteKey === `${d.id}:__reject__` ? noteInput(d, "reject") : null,
       ])
     }
     return ui.col({ w: "full", grow: 1, minH: 0, gap: 8, scrollY: true }, [
@@ -1614,6 +1760,7 @@ export default plugin.defineWindow((ctx: Any) => {
         roomNameEditor.Version(),
         roomSearchEditor.Version(),
         messageEditor.Version(),
+        decisionNoteEditor.Version(),
         selectedRoomId,
         tab,
         newRoomMode,
@@ -1632,12 +1779,14 @@ export default plugin.defineWindow((ctx: Any) => {
         lastError,
         busy,
         expandedDecision,
+        decisionNoteKey,
         JSON.stringify(selectedTargets),
         props.sessionId,
         overview?.rooms?.length ?? 0,
         (overview?.archivedRooms ?? []).map((r: Any) => r.id).join(","),
         state?.messages?.length ?? 0,
         state?.decisions?.length ?? 0,
+        (state?.decisions ?? []).map((d: Any) => `${d.id}:${d.state}:${d.resolution?.selectedOptionId ?? ""}:${d.resolution?.instruction ?? ""}`).join(","),
         state?.members?.length ?? 0,
         state?.run?.state ?? "",
         state?.run?.usedWakes ?? "",

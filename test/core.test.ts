@@ -1653,6 +1653,70 @@ test("default run policy dispatches to 7 workers concurrently; old default run l
   }
 })
 
+test("decision resolution keeps selected option + instruction; getRoomState exposes resolution for handled cards", async () => {
+  const t = await setup()
+  try {
+    const { room, manager, workerA } = await managedRoom(t.service)
+    const task = await t.service.assignTask({ roomId: room.id, managerMemberId: manager.id, workerMemberId: workerA.id, objective: "test" })
+    const testReq = await t.service.requestDecision({
+      roomId: room.id,
+      managerMemberId: manager.id,
+      category: "player_test",
+      title: "check visuals",
+      summary: "s",
+      reasonForEscalation: "r",
+      options: [
+        { id: "pass", label: "测试通过", description: "ok", recommended: true },
+        { id: "fail", label: "有问题", description: "fix" },
+      ],
+      recommendedOptionId: "pass",
+      taskIds: [task.task.id],
+      blockingScope: "task",
+      test: { steps: ["launch"] },
+    })
+    const res = await t.service.resolveDecision({
+      decisionId: testReq.id,
+      kind: "new_instruction",
+      selectedOptionId: "fail",
+      instruction: "光线太暗，请提高曝光",
+      idempotencyKey: "test-fail-note",
+    })
+    assert.equal(res.decision.state, "approved")
+    assert.equal(res.resolution.selectedOptionId, "fail")
+    assert.equal(res.resolution.instruction, "光线太暗，请提高曝光")
+    assert.equal(res.resolution.kind, "new_instruction")
+    assert.equal(t.service.getTask(task.task.id).state, "assigned")
+
+    const roomState = t.service.getRoomState(room.id) as any
+    const handled = roomState.decisions.find((d: any) => d.id === testReq.id)
+    assert.equal(handled.resolution.selectedOptionId, "fail")
+    assert.equal(handled.resolution.instruction, "光线太暗，请提高曝光")
+
+    const d2 = await t.service.requestDecision({
+      roomId: room.id,
+      managerMemberId: manager.id,
+      category: "direction",
+      title: "pick",
+      summary: "s",
+      reasonForEscalation: "r",
+      options: [{ id: "a", label: "A", description: "a" }],
+    })
+    await assert.rejects(
+      () =>
+        t.service.resolveDecision({
+          decisionId: d2.id,
+          kind: "new_instruction",
+          selectedOptionId: "missing",
+          instruction: "x",
+          idempotencyKey: "bad-option-note",
+        }),
+      /invalid_option/,
+    )
+  } finally {
+    t.cleanup()
+  }
+})
+
 test("policy gate: directions, budgets, cross-project, and dangerous actions require human or are denied", () => {
   assert.equal(evaluateAction({ actorRole: "manager", action: "task.assign" }), "allow")
   assert.equal(evaluateAction({ actorRole: "manager", action: "budget.increase" }), "deny")
