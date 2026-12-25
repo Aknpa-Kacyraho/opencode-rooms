@@ -63,6 +63,19 @@ function plain<T>(value: T): any {
   return JSON.parse(JSON.stringify(value))
 }
 
+const TEST_NEED_PATTERN =
+  /(?:待|请|需要|等待|交由)[^\n。]{0,14}(?:用户|玩家|你|人类)?[^\n。]{0,10}(?:测试|验收|试听|试驾|试玩|实机检查|确认|查看)|(?:试听|试驾|验收|试玩)[^\n。]{0,6}(?:门禁|检查)|(?:用户|玩家|你)[^\n。]{0,6}(?:试听|试驾|试玩|验收)/u
+
+function testCardReminder(service: RoomService, roomId: string, memberId: string, text: string): string | undefined {
+  const value = String(text ?? "")
+  if (!TEST_NEED_PATTERN.test(value)) return undefined
+  const hasPending = service
+    .listDecisions({ roomId, state: "pending" })
+    .some((d) => d.category === "player_test" && d.submittedByManagerId === memberId)
+  if (hasPending) return undefined
+  return "你的消息提到需要用户亲自测试/验收，但还没有提交玩家测试请求，用户不会在「待决策」里看到它。请立即调用 room_test_request（写清目标、准备、步骤、预期，并尽量提供 launchKind/launchValue 一键启动），不要只在聊天里说。"
+}
+
 function requireMember(service: RoomService, roomId: string, sessionID: string) {
   const member = service.findMemberBySession(roomId, sessionID)
   if (!member) throw new RoomError("not_member", "This session is not an active member of the room")
@@ -163,7 +176,8 @@ export default Plugin.define({
             expectsReply: input.expectsReply ?? "if_useful",
             parentMessageId: input.parentMessageId ?? null,
           })
-          return { message: res.message, deliveries: res.deliveries }
+          const reminder = testCardReminder(service, input.roomId, member.id, input.text)
+          return reminder ? { message: res.message, deliveries: res.deliveries, reminder } : { message: res.message, deliveries: res.deliveries }
         },
       )
 
@@ -178,7 +192,9 @@ export default Plugin.define({
         },
         async (input, context) => {
           const member = requireMember(service, input.roomId, context.sessionID)
-          return { message: await service.postStatus(member.id, input.roomId, input.text) }
+          const message = await service.postStatus(member.id, input.roomId, input.text)
+          const reminder = testCardReminder(service, input.roomId, member.id, input.text)
+          return reminder ? { message, reminder } : { message }
         },
       )
 
@@ -254,7 +270,9 @@ export default Plugin.define({
         async (input, context) => {
           const task = service.getTask(input.taskId)
           const worker = requireMember(service, task.roomId, context.sessionID)
-          return service.reportTask({ taskId: input.taskId, workerMemberId: worker.id, type: input.type as ReportType, text: input.text })
+          const report = await service.reportTask({ taskId: input.taskId, workerMemberId: worker.id, type: input.type as ReportType, text: input.text })
+          const reminder = testCardReminder(service, task.roomId, worker.id, input.text)
+          return reminder ? { ...report, reminder } : report
         },
       )
 
