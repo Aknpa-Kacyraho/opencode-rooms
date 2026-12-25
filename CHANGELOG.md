@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.2.2
+
+### Fixed / changed (GUI)
+- Member and candidate cards redesigned: drag handle is the card info area only; action buttons sit on their own full-width rows (outline variant, fixed min height) so they cannot be pushed off a narrow panel.
+- Drag & drop: candidates drag (`rooms-candidates`) into the "拖入会话卡片加入房间" drop zone; member cards drag (`rooms-members`) into "拖成员卡片到此处移出房间" drop zone. Buttons remain as fallback.
+- Busy guard prevents duplicate add/remove/promote clicks; session list changes now invalidate the panel memo.
+- Rooms panel width 460, sidebar 150; member target row scrolls horizontally.
+
 ## 0.2.1
 
 ### Fixed
