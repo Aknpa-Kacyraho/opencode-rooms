@@ -63,8 +63,14 @@ export class RoomService {
   private readonly id: (prefix: string) => string
   private readonly policy: RoomPolicy
   private readonly artifactsDir: string
+  private disposed = false
   readonly store: RoomStore
   readonly adapter: AgentAdapter
+
+  /** Stop async dispatch from writing through a store that is about to be closed. */
+  dispose(): void {
+    this.disposed = true
+  }
 
   constructor(store: RoomStore, adapter: AgentAdapter, options: RoomServiceOptions = {}) {
     this.store = store
@@ -366,9 +372,10 @@ export class RoomService {
 
   /** Permanently delete an archived room and its collaboration data. Shared artifact blobs are left in place. */
   async deleteRoom(roomId: ID, actor = "human"): Promise<{ deleted: true; roomId: ID }> {
-    const room = this.getRoomRow(roomId)
-    if (room.archivedAt === null) throw new RoomError("room_not_archived", "Archive the room before permanently deleting it")
+    this.getRoomRow(roomId)
     this.store.transaction(() => {
+      const room = this.getRoomRow(roomId)
+      if (room.archivedAt === null) throw new RoomError("room_not_archived", "Archive the room before permanently deleting it")
       this.store.run("DELETE FROM resolutions WHERE request_id IN (SELECT id FROM decisions WHERE room_id = ?)", roomId)
       this.store.run("DELETE FROM reports WHERE room_id = ?", roomId)
       this.store.run("DELETE FROM tasks WHERE room_id = ?", roomId)
@@ -410,7 +417,7 @@ export class RoomService {
     ref: AgentRef,
     input: { role?: MemberRole; name?: string; actor?: string } = {},
   ): Promise<RoomMember> {
-    const room = this.getRoomRow(roomId)
+    const room = this.requireWritableRoom(roomId)
     if (!ref.sessionId) throw new RoomError("invalid_ref", "sessionId is required")
     const existing = this.store.get("SELECT id FROM members WHERE room_id = ? AND session_id = ? AND left_at IS NULL", roomId, ref.sessionId)
     if (existing) throw new RoomError("already_member", `Session ${ref.sessionId} is already in room ${roomId}`)
@@ -469,6 +476,7 @@ export class RoomService {
   }
 
   async removeMember(roomId: ID, memberId: ID, actor = "human"): Promise<{ member: RoomMember; cancelledDeliveries: number }> {
+    this.requireWritableRoom(roomId)
     const member = this.requireActiveMember(roomId, memberId)
     const now = this.now()
     let cancelled = 0
@@ -489,6 +497,7 @@ export class RoomService {
   }
 
   async setManager(roomId: ID, memberId: ID, actor = "human"): Promise<{ room: Room; manager: RoomMember }> {
+    this.requireWritableRoom(roomId)
     const target = this.requireActiveMember(roomId, memberId)
     const now = this.now()
     this.store.transaction(() => {
@@ -768,6 +777,7 @@ export class RoomService {
     const row = this.store.get("SELECT * FROM deliveries WHERE id = ?", deliveryId) as any
     try {
       const receipt = await this.adapter.deliver({ ...envelopeBase, deliveryId })
+      if (this.disposed) return this.mapDelivery(row ?? { id: deliveryId, room_id: envelopeBase.roomId, member_id: envelopeBase.member.id, target_session_id: envelopeBase.member.agent.sessionId, reason: "", state: "cancelled", created_at: this.now(), updated_at: this.now() })
       const nextState = receipt.state === "unknown" ? "unknown" : "admitted"
       // Conditional write: if the delivery was cancelled while we awaited the transport,
       // never revive it as admitted/unknown.
@@ -779,6 +789,7 @@ export class RoomService {
         deliveryId,
       )
     } catch (error) {
+      if (this.disposed) return this.mapDelivery(row ?? { id: deliveryId, room_id: envelopeBase.roomId, member_id: envelopeBase.member.id, target_session_id: envelopeBase.member.agent.sessionId, reason: "", state: "cancelled", created_at: this.now(), updated_at: this.now() })
       const now = this.now()
       const marked = this.store.run("UPDATE deliveries SET state = 'failed', updated_at = ? WHERE id = ? AND state = 'queued'", now, deliveryId).changes
       // Refund the reserved wake so a transport failure does not silently burn budget.

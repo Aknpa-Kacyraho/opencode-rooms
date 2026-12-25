@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.2.7
+
+### Lifecycle / hot-reload hardening after GPT review
+- Archived rooms now reject `addMember` / `removeMember` / `setManager` with `room_archived` (all room mutations consistently go through `requireWritableRoom`).
+- `deleteRoom` re-checks archived state inside its transaction, preventing a concurrent unarchive from deleting an active room.
+- Store opens with `PRAGMA busy_timeout = 5000`; additive migrations tolerate duplicate-column races between multiple plugin instances.
+- Plugin unload sets a service `dispose()` barrier before closing SQLite, so an in-flight async dispatch cannot write through a closed connection.
+
 ## 0.2.6
 
 ### Fixed

@@ -213,20 +213,22 @@ export class RoomStore {
   static async open(path: string): Promise<RoomStore> {
     const db = await loadDatabase(path)
     const store = new RoomStore(db)
+    db.exec("PRAGMA busy_timeout = 5000")
     db.exec(SCHEMA)
-    // Additive migration for databases created before player_test payload existed.
-    const decisionCols = db.prepare("PRAGMA table_info(decisions)").all() as Array<{ name?: string }>
-    if (!decisionCols.some((c) => c.name === "test_payload")) {
-      db.exec("ALTER TABLE decisions ADD COLUMN test_payload TEXT")
+    // Additive migrations. Multiple plugin instances may open the same DB concurrently,
+    // so a duplicate-column race is harmless and ignored.
+    const migrate = (table: string, column: string, ddl: string) => {
+      const cols = db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name?: string }>
+      if (cols.some((c) => c.name === column)) return
+      try {
+        db.exec(ddl)
+      } catch (error) {
+        if (!String(error).toLowerCase().includes("duplicate column")) throw error
+      }
     }
-    const deliveryCols = db.prepare("PRAGMA table_info(deliveries)").all() as Array<{ name?: string }>
-    if (!deliveryCols.some((c) => c.name === "run_id")) {
-      db.exec("ALTER TABLE deliveries ADD COLUMN run_id TEXT")
-    }
-    const roomCols = db.prepare("PRAGMA table_info(rooms)").all() as Array<{ name?: string }>
-    if (!roomCols.some((c) => c.name === "archived_at")) {
-      db.exec("ALTER TABLE rooms ADD COLUMN archived_at INTEGER")
-    }
+    migrate("decisions", "test_payload", "ALTER TABLE decisions ADD COLUMN test_payload TEXT")
+    migrate("deliveries", "run_id", "ALTER TABLE deliveries ADD COLUMN run_id TEXT")
+    migrate("rooms", "archived_at", "ALTER TABLE rooms ADD COLUMN archived_at INTEGER")
     return store
   }
 

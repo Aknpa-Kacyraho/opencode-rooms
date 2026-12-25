@@ -690,6 +690,7 @@ export default Plugin.define({
 
     return () => {
       controller.abort()
+      service.dispose()
       try {
         service.store.close()
       } catch {}
