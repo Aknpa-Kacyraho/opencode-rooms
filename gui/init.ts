@@ -973,7 +973,7 @@ export default plugin.defineWindow((ctx: Any) => {
     const members = state?.members ?? []
     const allTo = Object.keys(selectedTargets).filter((k) => selectedTargets[k])
     return ui.col({ w: "full", gap: 6, px: 10, py: 8, border: "border-weak", borderWidth: 1, radius: 8, fill: "surface-1" }, [
-      ui.row({ gap: 4, align: "center", w: "full", scrollX: true }, [
+      ui.row({ gap: 4, align: "center", w: "full", wrap: true }, [
         ui.text("发给：", { size: 11, color: "text-weak" }),
         ...members.map((m: Any) => {
           const st = memberStatus(m)
@@ -1548,7 +1548,7 @@ export default plugin.defineWindow((ctx: Any) => {
         }),
       ]),
       (state?.members ?? []).length > 0
-        ? ui.row({ gap: 10, align: "center", w: "full", px: 4, scrollX: true }, (state?.members ?? []).map((m: Any) => {
+        ? ui.row({ gap: 10, align: "center", w: "full", px: 4, wrap: true }, (state?.members ?? []).map((m: Any) => {
             const st = memberStatus(m)
             return ui.box(
               {

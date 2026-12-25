@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.3
+
+### Member chips wrap instead of overflowing
+- Composer recipient chips (`发给：@...`) and the room header member status row now wrap onto multiple lines instead of using horizontal scroll, so rooms with many members (e.g. 8 sessions) show every target/status chip.
+
 ## 0.3.2
 
 ### GUI connection error recovery
