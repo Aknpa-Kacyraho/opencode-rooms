@@ -414,7 +414,7 @@ export default plugin.defineWindow((ctx: Any) => {
     const rooms = overview?.rooms ?? []
     const pendingByRoom: Record<string, number> = {}
     for (const d of overview?.pendingDecisions ?? []) pendingByRoom[d.roomId] = (pendingByRoom[d.roomId] ?? 0) + 1
-    return ui.col({ w: 180, h: "full", gap: 6, px: 8, py: 8, fill: "surface-1", border: "border-weak", borderWidth: 1, radius: 8 }, [
+    return ui.col({ w: 150, h: "full", gap: 6, px: 8, py: 8, fill: "surface-1", border: "border-weak", borderWidth: 1, radius: 8 }, [
       ui.text("房间", { size: 12, weight: "semibold", color: "text-weak" }),
       ui.col({ gap: 2, w: "full", grow: 1, scrollY: true }, rooms.map((room: Any) => {
         const active = room.id === selectedRoomId
@@ -561,7 +561,7 @@ export default plugin.defineWindow((ctx: Any) => {
     const members = state?.members ?? []
     const allTo = Object.keys(selectedTargets).filter((k) => selectedTargets[k])
     return ui.col({ w: "full", gap: 6, px: 10, py: 8, border: "border-weak", borderWidth: 1, radius: 8, fill: "surface-1" }, [
-      ui.row({ gap: 4, align: "center", w: "full" }, [
+      ui.row({ gap: 4, align: "center", w: "full", scrollX: true }, [
         ui.text("发给：", { size: 11, color: "text-weak" }),
         ...members.map((m: Any) => {
           const st = memberStatus(m)
@@ -675,43 +675,45 @@ export default plugin.defineWindow((ctx: Any) => {
       drop,
       ...members.map((m: Any) => {
         const st = memberStatus(m)
-        return ui.row({ key: `member-${m.id}`, w: "full", px: 8, py: 6, gap: 8, align: "center", fill: "surface-1", radius: 6 }, [
-          ui.col({ gap: 1, grow: 1, minW: 0 }, [
-            ui.row({ gap: 6, align: "center" }, [
-              ui.box({ cursor: "pointer", help: "点击打开会话", onPress: view.Handler(() => openSession(m.agent?.sessionId)) }, [
-                ui.text(m.name, { size: 13, weight: "semibold", truncate: true }),
-              ]),
-              ui.badge({ text: m.role === "manager" ? "Manager" : m.role === "worker" ? "Worker" : "Observer", variant: m.role === "manager" ? "accent" : "neutral" }),
-              ui.badge({ text: st.label, variant: st.busy ? "success" : "subtle" }),
+        return ui.col({ key: `member-${m.id}`, w: "full", px: 8, py: 6, gap: 3, fill: "surface-1", radius: 6 }, [
+          ui.row({ gap: 6, align: "center", w: "full" }, [
+            ui.box({ cursor: "pointer", help: "点击打开会话", onPress: view.Handler(() => openSession(m.agent?.sessionId)) }, [
+              ui.text(m.name, { size: 13, weight: "semibold", truncate: true }),
             ]),
-            ui.text(`${st.label} · ${st.detail}`, { size: 11, color: st.busy ? "status-success" : "text-weak", truncate: true, help: `${st.label} · ${st.detail}` }),
-            ui.text(`工作区：${workspaceName(m.agent?.directory)}`, { size: 11, color: "text-weak", truncate: true, help: m.agent?.directory ?? "未记录工作区" }),
-            ui.text(m.agent?.sessionId ?? "", { size: 10, color: "text-weak", truncate: true }),
+            ui.badge({ text: m.role === "manager" ? "Manager" : m.role === "worker" ? "Worker" : "Observer", variant: m.role === "manager" ? "accent" : "neutral" }),
+            ui.badge({ text: st.label, variant: st.busy ? "success" : "subtle" }),
           ]),
-          m.role !== "manager"
-            ? ui.button({ text: "设为 Manager", size: "small", variant: "ghost", onPress: view.Handler(() => makeManager(m.id)) })
-            : null,
-          ui.button({ text: "移出", size: "small", variant: "ghost", onPress: view.Handler(() => removeMember(m.id)) }),
+          ui.text(`${st.label} · ${st.detail}`, { size: 11, color: st.busy ? "status-success" : "text-weak", truncate: true, help: `${st.label} · ${st.detail}` }),
+          ui.text(`工作区：${workspaceName(m.agent?.directory)}`, { size: 11, color: "text-weak", truncate: true, help: m.agent?.directory ?? "未记录工作区" }),
+          ui.text(m.agent?.sessionId ?? "", { size: 10, color: "text-weak", truncate: true }),
+          ui.row({ key: `mactions-${m.id}`, gap: 6, align: "center", w: "full" }, [
+            m.role !== "manager"
+              ? ui.button({ key: `promote-${m.id}`, text: "设为 Manager", size: "small", variant: "outline", onPress: view.Handler(() => makeManager(m.id)) })
+              : null,
+            ui.spacer(),
+            ui.button({ key: `remove-${m.id}`, text: "移出", size: "small", variant: "ghost", onPress: view.Handler(() => removeMember(m.id)) }),
+          ]),
         ])
       }),
       ui.divider(),
       ui.text("可加入的会话（拖动或点击）", { size: 12, weight: "semibold", color: "text-weak" }),
       ...candidates.slice(0, 30).map((s: Any) =>
         ui.dragItem({ key: `drag-${s.id}`, group: "rooms-sessions", data: s.id, w: "full" }, [
-          ui.row({ w: "full", px: 8, py: 6, gap: 8, align: "center", fill: "surface-1", radius: 6 }, [
-            ui.col({ gap: 1, grow: 1, minW: 0 }, [
-              ui.box({ cursor: "pointer", help: "点击打开会话", onPress: view.Handler(() => openSession(s.id)) }, [
-                ui.text(s.title || s.id, { size: 12, truncate: true }),
-              ]),
-              ui.text(`工作区：${workspaceName(s.directory)}`, { size: 10, color: "text-weak", truncate: true, help: s.directory ?? "未记录工作区" }),
-              ui.text(s.id, { size: 10, color: "text-weak", truncate: true }),
+          ui.col({ w: "full", px: 8, py: 6, gap: 3, fill: "surface-1", radius: 6 }, [
+            ui.box({ cursor: "pointer", help: "点击打开会话", onPress: view.Handler(() => openSession(s.id)) }, [
+              ui.text(s.title || s.id, { size: 12, weight: "semibold", truncate: true }),
             ]),
-            ui.button({
-              text: "加入",
-              size: "small",
-              variant: "outline",
-              onPress: view.Handler(() => addMember(s.id, "worker", s.title, s.directory ?? s.location?.directory)),
-            }),
+            ui.text(`工作区：${workspaceName(s.directory)}`, { size: 10, color: "text-weak", truncate: true, help: s.directory ?? "未记录工作区" }),
+            ui.text(s.id, { size: 10, color: "text-weak", truncate: true }),
+            ui.row({ key: `cact-${s.id}`, w: "full", justify: "end" }, [
+              ui.button({
+                key: `join-${s.id}`,
+                text: "加入",
+                size: "small",
+                variant: "primary",
+                onPress: view.Handler(() => addMember(s.id, "worker", s.title, s.directory ?? s.location?.directory)),
+              }),
+            ]),
           ]),
         ]),
       ),
@@ -937,7 +939,7 @@ export default plugin.defineWindow((ctx: Any) => {
     title: "Rooms",
     description: "多会话群聊、分层管理与待决策收件箱",
     wide: true,
-    width: 380,
+    width: 460,
     render: (view: Any, props: Any) => {
       const version = [
         changed.Version(),
