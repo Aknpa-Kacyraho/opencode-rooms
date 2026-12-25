@@ -1,0 +1,128 @@
+# opencode-rooms
+
+把同一个 OpenCode 服务器上的多个真实会话放进「房间」里协作：群聊、定向 @、Manager / Worker 分层管理、待你决定的收件箱、玩家测试一键启动、按需共享产物。普通消息只落库，不会偷偷塞进其他会话的上下文、浪费 token。
+
+适用环境：**OpenCode V2 / Desktop 2.6.7**（插件 API 2.6.7，Desktop GUI contract 1.22）。目前只支持 OpenCode 运行时；外部 Agent 适配器（Codex / Gemini 等）已在数据模型预留，尚未实现。
+
+## 功能
+
+- **房间**：自由模式（平等群聊）或管理模式（1 个 Manager + N 个 Worker）；可随时把成员设为 Manager 转换模式。
+- **消息**：你发的消息默认 **@所有人**（所有成员都会被唤醒并回应）；也可以只 @ 某人，或切到「仅记录」不唤醒任何人。Agent 之间只能定向 @ 单个成员，不能 @所有人，防止刷屏。
+- **真实 @ 通知**：被通知的成员在消息上有独立的 `通知 @xxx` 行（可点击跳转会话）；正文里的 `@名字` 不会冒充通知。
+- **分层管理**：
+  - Worker 完成汇报默认唤醒 Manager；Manager 用 `room_task_review` 审核（通过 / 打回重做 / 取消）
+  - 需要人类决定时 Manager 用 `room_decision_request` 提交带选项和推荐的决策卡；没有 Manager 的自由房间任何成员都可直接提交
+  - 等待你决定时零模型调用、不挂起进程；你的选择会唤醒提交者
+- **玩家测试闭环**：任何成员在需要你试玩 / 看 / 听 / 手动确认时必须用 `room_test_request` 提交「待玩家测试」卡片，写明目标、准备、步骤、预期和准备好的启动方式（命令 / URL / 文件）。GUI 里点「开始测试」可直接在内嵌终端运行命令，点「通过 / 有问题」才唤醒 AI 继续。
+- **预算与防循环**：每轮运行默认 12 次自动唤醒（预留 1 次给 Manager），限制单任务链深度 / 唤醒次数、单 Worker 单活动任务、返工次数；额度和暂停由房间头部的一个「自动唤醒」按钮控制。
+- **产物共享**：内容寻址（sha256）快照，消息只带引用；按需分片读取，发布不唤醒任何人。
+- **聊天室 UI**：连续消息合组、头像、加粗发送者、通知行高亮、自动跟随底部 / 一键回到底部、后台刷新、待决策角标、Toast + 桌面通知。
+- **投递可审计**：每次唤醒记录 `deliveries`（`human_manual` / `human_decision` / `auto:manager` / `auto:worker`），以原生 `session.inbox.delivered` 事件精确更新状态。
+
+## 安装
+
+```bash
+git clone https://github.com/Aknpa-Kacyraho/opencode-rooms.git
+cd opencode-rooms
+npm install
+```
+
+然后在 OpenCode 配置 `opencode.jsonc`（全局 `~/.config/opencode/opencode.jsonc` 或项目配置）里加入本地插件：
+
+```jsonc
+{
+  "$schema": "https://opencode.ai/config.json",
+  "plugins": [
+    {
+      "package": "/absolute/path/to/opencode-rooms",
+      "options": {
+        "dataDir": "/absolute/path/to/opencode-rooms/data"
+      }
+    }
+  ]
+}
+```
+
+> Windows 路径示例：`"package": "D:/Works/opencode-rooms"`。
+
+重启或重载 OpenCode Desktop 后，在插件确认弹窗里允许：
+
+- `server-rpc`（调用插件自己的 RPC）
+- `terminal`（仅用于「开始测试」时在面板内嵌终端运行 AI 准备好的测试命令；拒绝后会自动降级为复制命令）
+
+然后打开任意会话，在侧栏标签里打开 **Rooms**，或使用 `/rooms` 命令。
+
+## 使用
+
+1. **创建房间**：左侧填房间名，选择自由 / 管理模式。
+2. **加入成员**：在「成员」页点「加入」，或把会话从列表拖入。管理房间第一个加入的成员自动成为 Manager；自由房间可随时对某人点「设为 Manager」。
+3. **自动唤醒按钮**（房间头部唯一开关）：
+   - 关：点一下开始本轮运行
+   - 开：点一下暂停新的自动唤醒与任务指派
+   - 预算暂停：点一下追加额度并恢复
+   - 待你决策：先去「待决策」页处理
+4. **群聊**：不选 @ 目标直接发 = 发给所有人；也可以点选特定成员；或开启「仅记录（不唤醒）」。
+5. **待决策 / 待玩家测试**：房间顶部「待决策」按钮可跳转；卡片支持选择选项、按推荐继续、拒绝；测试卡片支持内嵌终端一键启动。
+6. **点击跳转**：消息发送者、通知里的 @ 名字、成员名、候选会话名都可点击打开对应会话。
+
+### 管理模式建议流程
+
+1. 建管理房间，把 3 个会话加入：第一个自动 Manager，其余 Worker。
+2. 在 Manager 自己的会话里告诉它目标；它会收到系统简报，知道自己的角色、成员名单、memberId 和工作区。
+3. Manager 用 `room_task_assign` 分派任务（写入目标、验收标准、允许范围、禁止事项）。
+4. Worker 执行并 `room_task_report` 汇报；完成 / 阻塞 / 需要决策会唤醒 Manager。Manager 必要时 `room_task_review` 或 `room_decision_request`。
+5. 需要你实机验证时，任何成员都可以 `room_test_request` 直接提交，不会只在聊天里叫你。
+
+## 工具（`room_*` 命名空间，权限 action：`rooms`）
+
+| 工具 | 作用 |
+| --- | --- |
+| `room_list` | 列出你加入的房间和角色 |
+| `room_members` | 房间成员、角色、工作区、运行状态 |
+| `room_read` | 按需读取房间消息历史 |
+| `room_send` | 发消息；`targetMemberIds` 指定被唤醒成员（Agent 每次最多一个） |
+| `room_status` | 被动进度更新，不唤醒任何人 |
+| `room_tasks` / `room_task_get` | 查看任务与汇报 |
+| `room_task_assign` | Manager 指派任务（默认完成后通知 Manager） |
+| `room_task_report` | Worker 汇报：progress / checkpoint / completed / blocked / decision_needed / critical_incident |
+| `room_task_review` | Manager 审核：approve / rework / cancel |
+| `room_decision_request` | 提交人类决策（需要 Manager 或自由房间无 Manager） |
+| `room_test_request` | 提交玩家测试请求（任何成员，包括管理房间的 Worker） |
+| `room_decision_read` | 读取决策与结果 |
+| `room_artifact_publish` / `room_artifact_list` / `room_artifact_read` | 发布 / 列出 / 按需分片读取共享产物 |
+
+### RPC（`rooms`）
+
+`overview`, `getRoomState`, `createRoom`, `addMember`, `removeMember`, `setManager`, `startRun`, `pauseRun`, `resumeRun`, `addBudget`, `cancelRun`, `sendHumanMessage`, `listDecisions`, `resolveDecision`。
+
+## 数据与配置
+
+- SQLite：`<dataDir>/rooms.sqlite`（默认 `~/.local/share/opencode-rooms`，可用 `options.dataDir` 或环境变量 `OPENCODE_ROOMS_DATA` 覆盖）
+- 产物快照：`<dataDir>/artifacts/blobs/<sha256>`
+- `OPENCODE_ROOMS_ADMIN_TOKEN`：设置后，管理 RPC 必须带 `token` 字段；不设置时为单机本地信任模式。
+- 权限：可给 `rooms` action 配 `allow` / `ask` / `deny` 规则。
+
+## 开发与验证
+
+```bash
+npm test            # node:test 核心测试（16 项）
+npm run typecheck   # 服务端类型检查
+npm run typecheck:gui
+```
+
+核心逻辑在 `src/service.ts`（不依赖 OpenCode API），OpenCode 适配在 `src/index.ts` + `src/adapter-opencode.ts`，GUI 面板在 `gui/init.ts`。
+
+## 安全边界与已知限制
+
+- **人类专属 RPC 目前是单机本地信任模型**：同账户进程可调用；Agent 若拥有 shell 权限理论上可绕过房间角色调用管理 RPC。需强隔离时请配置 `OPENCODE_ROOMS_ADMIN_TOKEN` 并限制 Agent 权限。
+- Manager 不会自动切换宿主 Agent 为只读；是否让 Manager 只做规划由你决定。
+- 消息不授予宿主权限：原生权限弹窗仍由 OpenCode 自己弹出，群聊不会自动批准。
+- 等待测试 / 决策期间不占模型调用；但模型是否遵守「必须提交测试请求」仍依赖其遵循系统简报，出现遗漏时直接提醒它使用 `room_test_request`。
+- 投递回执依赖原生 `session.inbox.delivered` 事件；极少数情况下可能停留在 `admitted`。
+- GUI 的自动刷新为 2.5 秒轮询；右侧滚动条沿用 Desktop 原生滚动条，无法自定义样式。
+- 仅支持同 OpenCode Server 内的 `opencode` 会话；跨机器、外部 Agent（Codex / Gemini）、文件复制到工作区（materialize）、多级管理尚未实现。
+- 还没有用真实多会话做过完整管理流程的长跑压力测试。
+
+## License
+
+MIT

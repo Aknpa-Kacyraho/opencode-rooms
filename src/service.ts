@@ -1,0 +1,1411 @@
+import { createHash, randomUUID } from "node:crypto"
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
+import { join } from "node:path"
+import type { AgentAdapter, DeliveryEnvelope } from "./adapter.ts"
+import { evaluateAction, type ActionContext, type PolicyResult } from "./policy.ts"
+import type { RoomStore } from "./store.ts"
+import {
+  DEFAULT_POLICY,
+  type AgentRef,
+  type Artifact,
+  type DecisionCategory,
+  type DecisionOption,
+  type DecisionRequest,
+  type DecisionResolution,
+  type Delivery,
+  type ExpectsReply,
+  type ID,
+  type MemberRole,
+  type MessageKind,
+  type PlayerTestPayload,
+  type ReportType,
+  type ResolutionKind,
+  type Room,
+  type RoomMember,
+  type RoomMessage,
+  type RoomPolicy,
+  type RunState,
+  type TaskState,
+  type WorkOrder,
+  type WorkReport,
+  type WorkRun,
+} from "./types.ts"
+
+export class RoomError extends Error {
+  readonly code: string
+  constructor(code: string, message: string) {
+    super(`${code}: ${message}`)
+    this.code = code
+    this.name = "RoomError"
+  }
+}
+
+export interface RoomServiceOptions {
+  artifactsDir?: string
+  now?: () => number
+  id?: (prefix: string) => string
+  policy?: Partial<RoomPolicy>
+  adapter?: AgentAdapter
+}
+
+interface WakeOutcome {
+  memberId: ID
+  deliveryId: ID | null
+  queued: boolean
+  reason: string
+}
+
+const TERMINAL_RUN_STATES: RunState[] = ["completed", "cancelled"]
+const ACTIVE_TASK_STATES: TaskState[] = ["assigned", "running", "blocked", "waiting_decision", "review"]
+
+export class RoomService {
+  private readonly now: () => number
+  private readonly id: (prefix: string) => string
+  private readonly policy: RoomPolicy
+  private readonly artifactsDir: string
+  readonly store: RoomStore
+  readonly adapter: AgentAdapter
+
+  constructor(store: RoomStore, adapter: AgentAdapter, options: RoomServiceOptions = {}) {
+    this.store = store
+    this.adapter = adapter
+    this.now = options.now ?? (() => Date.now())
+    this.id = options.id ?? ((prefix) => `${prefix}_${randomUUID().replaceAll("-", "").slice(0, 16)}`)
+    this.policy = { ...DEFAULT_POLICY, ...(options.policy ?? {}) }
+    this.artifactsDir = options.artifactsDir ?? join(process.cwd(), ".opencode-rooms-data")
+  }
+
+  // ---------- primitives ----------
+
+  private audit(roomId: ID, actor: string, action: string, detail: unknown = {}): void {
+    this.store.run(
+      "INSERT INTO management_audit (room_id, actor, action, detail, created_at) VALUES (?, ?, ?, ?, ?)",
+      roomId,
+      actor,
+      action,
+      JSON.stringify(detail),
+      this.now(),
+    )
+  }
+
+  private mapRoom(r: any): Room {
+    return {
+      id: r.id,
+      name: r.name,
+      mode: r.mode,
+      objective: r.objective,
+      rootManagerMemberId: r.root_manager_member_id ?? null,
+      hierarchyVersion: r.hierarchy_version,
+      policyVersion: r.policy_version,
+      maxHierarchyDepth: r.max_hierarchy_depth,
+      createdAt: r.created_at,
+    }
+  }
+
+  private mapMember(r: any): RoomMember {
+    return {
+      id: r.id,
+      roomId: r.room_id,
+      agent: {
+        runtime: r.runtime,
+        sessionId: r.session_id,
+        directory: r.directory ?? undefined,
+        projectId: r.project_id ?? undefined,
+        workspaceId: r.workspace_id ?? undefined,
+      },
+      name: r.name,
+      role: r.role,
+      reportsTo: r.reports_to ?? null,
+      membershipEpoch: r.membership_epoch,
+      roleEpoch: r.role_epoch,
+      capabilities: JSON.parse(r.capabilities ?? "[]"),
+      joinedAt: r.joined_at,
+      leftAt: r.left_at ?? null,
+    }
+  }
+
+  private mapMessage(r: any): RoomMessage {
+    return {
+      id: r.id,
+      roomId: r.room_id,
+      senderKind: r.sender_kind,
+      senderMemberId: r.sender_member_id ?? null,
+      kind: r.kind,
+      text: r.text,
+      targets: JSON.parse(r.targets ?? "[]"),
+      expectsReply: r.expects_reply,
+      chainId: r.chain_id ?? null,
+      parentMessageId: r.parent_message_id ?? null,
+      depth: r.depth,
+      artifactRefs: JSON.parse(r.artifact_refs ?? "[]"),
+      createdAt: r.created_at,
+    }
+  }
+
+  private mapRun(r: any): WorkRun {
+    return {
+      id: r.id,
+      roomId: r.room_id,
+      objective: r.objective,
+      state: r.state,
+      maxAutoWakes: r.max_auto_wakes,
+      usedWakes: r.used_wakes,
+      reservedWakes: r.reserved_wakes,
+      maxChainDepth: r.max_chain_depth,
+      maxChainWakes: r.max_chain_wakes,
+      maxConcurrentWakes: r.max_concurrent_wakes,
+      maxPendingPerSession: r.max_pending_per_session,
+      createdAt: r.created_at,
+      updatedAt: r.updated_at,
+    }
+  }
+
+  private mapTask(r: any): WorkOrder {
+    return {
+      id: r.id,
+      roomId: r.room_id,
+      runId: r.run_id,
+      assignedByMemberId: r.assigned_by_member_id,
+      assignedToMemberId: r.assigned_to_member_id,
+      objective: r.objective,
+      acceptanceCriteria: JSON.parse(r.acceptance_criteria ?? "[]"),
+      allowedScope: JSON.parse(r.allowed_scope ?? "[]"),
+      forbiddenActions: JSON.parse(r.forbidden_actions ?? "[]"),
+      state: r.state,
+      completionMode: r.completion_mode,
+      reviewRound: r.review_round,
+      attemptCount: r.attempt_count,
+      chainId: r.chain_id,
+      createdAt: r.created_at,
+      updatedAt: r.updated_at,
+    }
+  }
+
+  private mapReport(r: any): WorkReport {
+    return {
+      id: r.id,
+      roomId: r.room_id,
+      taskId: r.task_id,
+      workerMemberId: r.worker_member_id,
+      managerMemberId: r.manager_member_id ?? null,
+      type: r.type,
+      text: r.text,
+      createdAt: r.created_at,
+    }
+  }
+
+  private mapDecision(r: any): DecisionRequest {
+    return {
+      id: r.id,
+      roomId: r.room_id,
+      runId: r.run_id,
+      sourceMemberId: r.source_member_id,
+      submittedByManagerId: r.submitted_by_manager_id,
+      taskIds: JSON.parse(r.task_ids ?? "[]"),
+      category: r.category,
+      title: r.title,
+      summary: r.summary,
+      reasonForEscalation: r.reason_for_escalation,
+      impactIfDeferred: r.impact_if_deferred,
+      options: JSON.parse(r.options ?? "[]"),
+      test: r.test_payload ? JSON.parse(r.test_payload) : null,
+      recommendedOptionId: r.recommended_option_id ?? null,
+      blockingScope: r.blocking_scope,
+      state: r.state,
+      revision: r.revision,
+      createdAt: r.created_at,
+      resolvedAt: r.resolved_at ?? null,
+    }
+  }
+
+  private mapResolution(r: any): DecisionResolution {
+    return {
+      id: r.id,
+      requestId: r.request_id,
+      requestRevision: r.request_revision,
+      kind: r.kind,
+      selectedOptionId: r.selected_option_id ?? null,
+      instruction: r.instruction ?? null,
+      resolvedBy: r.resolved_by,
+      idempotencyKey: r.idempotency_key,
+      createdAt: r.created_at,
+    }
+  }
+
+  private mapArtifact(r: any): Artifact {
+    return {
+      id: r.id,
+      roomId: r.room_id,
+      publisherMemberId: r.publisher_member_id,
+      name: r.name,
+      mimeType: r.mime_type,
+      sizeBytes: r.size_bytes,
+      sha256: r.sha256,
+      description: r.description,
+      version: r.version,
+      createdAt: r.created_at,
+    }
+  }
+
+  private mapDelivery(r: any): Delivery {
+    return {
+      id: r.id,
+      roomId: r.room_id,
+      messageId: r.message_id ?? null,
+      memberId: r.member_id,
+      targetSessionId: r.target_session_id,
+      reason: r.reason,
+      state: r.state,
+      externalMessageId: r.external_message_id ?? null,
+      chainId: r.chain_id ?? null,
+      createdAt: r.created_at,
+      updatedAt: r.updated_at,
+    }
+  }
+
+  private getRoomRow(roomId: ID): Room {
+    const row = this.store.get("SELECT * FROM rooms WHERE id = ?", roomId)
+    if (!row) throw new RoomError("room_not_found", `Room not found: ${roomId}`)
+    return this.mapRoom(row)
+  }
+
+  private getMemberRow(memberId: ID): RoomMember {
+    const row = this.store.get("SELECT * FROM members WHERE id = ?", memberId)
+    if (!row) throw new RoomError("member_not_found", `Member not found: ${memberId}`)
+    return this.mapMember(row)
+  }
+
+  private requireActiveMember(roomId: ID, memberId: ID): RoomMember {
+    const m = this.getMemberRow(memberId)
+    if (m.roomId !== roomId || m.leftAt !== null) throw new RoomError("member_inactive", `Member ${memberId} is not active in room ${roomId}`)
+    return m
+  }
+
+  private requireRole(roomId: ID, memberId: ID, roles: MemberRole[]): RoomMember {
+    const m = this.requireActiveMember(roomId, memberId)
+    if (!roles.includes(m.role)) throw new RoomError("forbidden", `Member ${m.name} (${m.role}) is not allowed to do this`)
+    return m
+  }
+
+  private getRunRow(runId: ID): WorkRun {
+    const row = this.store.get("SELECT * FROM runs WHERE id = ?", runId)
+    if (!row) throw new RoomError("run_not_found", `Run not found: ${runId}`)
+    return this.mapRun(row)
+  }
+
+  private getTaskRow(taskId: ID): WorkOrder {
+    const row = this.store.get("SELECT * FROM tasks WHERE id = ?", taskId)
+    if (!row) throw new RoomError("task_not_found", `Task not found: ${taskId}`)
+    return this.mapTask(row)
+  }
+
+  private getDecisionRow(decisionId: ID): DecisionRequest {
+    const row = this.store.get("SELECT * FROM decisions WHERE id = ?", decisionId)
+    if (!row) throw new RoomError("decision_not_found", `Decision not found: ${decisionId}`)
+    return this.mapDecision(row)
+  }
+
+  // ---------- rooms & membership (human administration) ----------
+
+  async createRoom(input: { name: string; mode?: "flat" | "managed"; objective?: string; maxHierarchyDepth?: number; actor?: string }): Promise<Room> {
+    const id = this.id("room")
+    const now = this.now()
+    const mode = input.mode ?? "flat"
+    this.store.run(
+      `INSERT INTO rooms (id, name, mode, objective, root_manager_member_id, hierarchy_version, policy_version, max_hierarchy_depth, created_at)
+       VALUES (?, ?, ?, ?, NULL, 1, 1, ?, ?)`,
+      id,
+      input.name,
+      mode,
+      input.objective ?? "",
+      input.maxHierarchyDepth ?? 1,
+      now,
+    )
+    this.audit(id, input.actor ?? "human", "room.create", { name: input.name, mode })
+    return this.getRoomRow(id)
+  }
+
+  listRooms(): Room[] {
+    return this.store.all("SELECT * FROM rooms ORDER BY created_at DESC").map((r) => this.mapRoom(r))
+  }
+
+  getRoom(roomId: ID): Room {
+    return this.getRoomRow(roomId)
+  }
+
+  listMembers(roomId: ID, includeLeft = false): RoomMember[] {
+    const sql = includeLeft
+      ? "SELECT * FROM members WHERE room_id = ? ORDER BY joined_at"
+      : "SELECT * FROM members WHERE room_id = ? AND left_at IS NULL ORDER BY joined_at"
+    return this.store.all(sql, roomId).map((r) => this.mapMember(r))
+  }
+
+  findMemberBySession(roomId: ID, sessionId: string): RoomMember | undefined {
+    const row = this.store.get("SELECT * FROM members WHERE room_id = ? AND session_id = ? AND left_at IS NULL ORDER BY joined_at DESC LIMIT 1", roomId, sessionId)
+    return row ? this.mapMember(row) : undefined
+  }
+
+  findMembersBySession(sessionId: string): RoomMember[] {
+    return this.store.all("SELECT * FROM members WHERE session_id = ? AND left_at IS NULL", sessionId).map((r) => this.mapMember(r))
+  }
+
+  async addMember(
+    roomId: ID,
+    ref: AgentRef,
+    input: { role?: MemberRole; name?: string; actor?: string } = {},
+  ): Promise<RoomMember> {
+    const room = this.getRoomRow(roomId)
+    if (!ref.sessionId) throw new RoomError("invalid_ref", "sessionId is required")
+    const existing = this.store.get("SELECT id FROM members WHERE room_id = ? AND session_id = ? AND left_at IS NULL", roomId, ref.sessionId)
+    if (existing) throw new RoomError("already_member", `Session ${ref.sessionId} is already in room ${roomId}`)
+    const role = input.role ?? "worker"
+    if (role === "manager" && room.rootManagerMemberId) {
+      throw new RoomError("manager_exists", "Room already has a manager; use setManager")
+    }
+    if (room.mode === "managed" && role === "worker" && !room.rootManagerMemberId) {
+      throw new RoomError("manager_required", "Add a manager first for a managed room")
+    }
+    const id = this.id("mem")
+    let name = input.name?.trim() || `session-${ref.sessionId.slice(-4)}`
+    // Keep names unique among active members so same-titled sessions from different
+    // workspaces remain distinguishable in mentions and reports.
+    const nameTaken = (candidate: string) =>
+      !!this.store.get("SELECT id FROM members WHERE room_id = ? AND left_at IS NULL AND name = ?", roomId, candidate)
+    if (nameTaken(name)) {
+      const folder = (ref.directory ?? "").replace(/[\\/]+$/, "").split(/[\\/]/).filter(Boolean).pop()
+      const base = folder ? `${name} (${folder})` : name
+      name = base
+      let n = 2
+      while (nameTaken(name)) name = `${base} #${n++}`
+    }
+    const reportsTo = role === "worker" ? room.rootManagerMemberId : null
+    const prev = this.store.get("SELECT MAX(membership_epoch) AS e FROM members WHERE room_id = ? AND session_id = ?", roomId, ref.sessionId) as any
+    const epoch = Number(prev?.e ?? 0) + 1
+    this.store.run(
+      `INSERT INTO members (id, room_id, runtime, session_id, directory, project_id, workspace_id, name, role, reports_to, membership_epoch, role_epoch, capabilities, joined_at, left_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, '[]', ?, NULL)`,
+      id,
+      roomId,
+      ref.runtime ?? "opencode",
+      ref.sessionId,
+      ref.directory ?? null,
+      ref.projectId ?? null,
+      ref.workspaceId ?? null,
+      name,
+      role,
+      reportsTo,
+      epoch,
+      this.now(),
+    )
+    if (role === "manager") {
+      this.store.run("UPDATE rooms SET root_manager_member_id = ?, hierarchy_version = hierarchy_version + 1 WHERE id = ?", id, roomId)
+    }
+    this.audit(roomId, input.actor ?? "human", "member.add", { memberId: id, sessionId: ref.sessionId, role })
+    return this.getMemberRow(id)
+  }
+
+  async removeMember(roomId: ID, memberId: ID, actor = "human"): Promise<{ member: RoomMember; cancelledDeliveries: number }> {
+    const member = this.requireActiveMember(roomId, memberId)
+    const now = this.now()
+    let cancelled = 0
+    this.store.transaction(() => {
+      this.store.run("UPDATE members SET left_at = ?, membership_epoch = membership_epoch + 1 WHERE id = ?", now, memberId)
+      cancelled = this.store.run(
+        "UPDATE deliveries SET state = 'cancelled', updated_at = ? WHERE member_id = ? AND state IN ('queued','admitted','unknown')",
+        now,
+        memberId,
+      ).changes
+      if (member.role === "manager") {
+        this.store.run("UPDATE rooms SET root_manager_member_id = NULL, hierarchy_version = hierarchy_version + 1 WHERE id = ?", roomId)
+        this.store.run("UPDATE members SET reports_to = NULL WHERE room_id = ? AND reports_to = ? AND left_at IS NULL", roomId, memberId)
+      }
+      this.audit(roomId, actor, "member.remove", { memberId })
+    })
+    return { member: this.getMemberRow(memberId), cancelledDeliveries: cancelled }
+  }
+
+  async setManager(roomId: ID, memberId: ID, actor = "human"): Promise<{ room: Room; manager: RoomMember }> {
+    const target = this.requireActiveMember(roomId, memberId)
+    const now = this.now()
+    this.store.transaction(() => {
+      const prev = this.getRoomRow(roomId).rootManagerMemberId
+      if (prev && prev !== memberId) {
+        this.store.run("UPDATE members SET role = 'worker', reports_to = ?, role_epoch = role_epoch + 1 WHERE id = ?", memberId, prev)
+        this.store.run(
+          "UPDATE deliveries SET state = 'cancelled', updated_at = ? WHERE member_id = ? AND state IN ('queued','admitted','unknown')",
+          now,
+          prev,
+        )
+      }
+      this.store.run("UPDATE members SET role = 'manager', reports_to = NULL, role_epoch = role_epoch + 1 WHERE id = ?", memberId)
+      this.store.run(
+        "UPDATE members SET reports_to = ? WHERE room_id = ? AND left_at IS NULL AND id != ? AND role = 'worker'",
+        memberId,
+        roomId,
+        memberId,
+      )
+      this.store.run(
+        "UPDATE rooms SET root_manager_member_id = ?, hierarchy_version = hierarchy_version + 1, mode = CASE WHEN mode = 'flat' THEN 'managed' ELSE mode END WHERE id = ?",
+        memberId,
+        roomId,
+      )
+      this.audit(roomId, actor, "management.setManager", { from: prev, to: memberId, targetRole: target.role })
+    })
+    return { room: this.getRoomRow(roomId), manager: this.getMemberRow(memberId) }
+  }
+
+  // ---------- runs & budget ----------
+
+  getActiveRun(roomId: ID): WorkRun | undefined {
+    const row = this.store.get(
+      "SELECT * FROM runs WHERE room_id = ? AND state NOT IN ('completed','cancelled') ORDER BY created_at DESC LIMIT 1",
+      roomId,
+    )
+    return row ? this.mapRun(row) : undefined
+  }
+
+  startRun(roomId: ID, objective: string, overrides: Partial<RoomPolicy> = {}, actor = "human"): WorkRun {
+    const room = this.getRoomRow(roomId)
+    const active = this.getActiveRun(roomId)
+    if (active) throw new RoomError("run_active", `Room ${roomId} already has an active run ${active.id}`)
+    const p = { ...this.policy, ...overrides }
+    const id = this.id("run")
+    const now = this.now()
+    this.store.run(
+      `INSERT INTO runs (id, room_id, objective, state, max_auto_wakes, used_wakes, reserved_wakes, max_chain_depth, max_chain_wakes, max_concurrent_wakes, max_pending_per_session, created_at, updated_at)
+       VALUES (?, ?, ?, 'running', ?, 0, ?, ?, ?, ?, ?, ?, ?)`,
+      id,
+      roomId,
+      objective || room.objective,
+      p.maxAutoWakes,
+      p.reservedWakes,
+      p.maxChainDepth,
+      p.maxChainWakes,
+      p.maxConcurrentWakes,
+      p.maxPendingPerSession,
+      now,
+      now,
+    )
+    this.audit(roomId, actor, "run.start", { runId: id, objective })
+    return this.getRunRow(id)
+  }
+
+  private ensureRun(roomId: ID): WorkRun {
+    return this.getActiveRun(roomId) ?? this.startRun(roomId, this.getRoomRow(roomId).objective, {}, "system")
+  }
+
+  getRun(runId: ID): WorkRun {
+    return this.getRunRow(runId)
+  }
+
+  pauseRun(runId: ID, emergency = false, actor = "human"): WorkRun {
+    const run = this.getRunRow(runId)
+    const now = this.now()
+    this.store.transaction(() => {
+      this.store.run("UPDATE runs SET state = 'paused', updated_at = ? WHERE id = ?", now, runId)
+      if (emergency) {
+        this.store.run(
+          "UPDATE deliveries SET state = 'cancelled', updated_at = ? WHERE room_id = ? AND state IN ('queued','admitted','unknown')",
+          now,
+          run.roomId,
+        )
+      }
+      this.audit(run.roomId, actor, emergency ? "run.emergencyStop" : "run.pause", { runId })
+    })
+    return this.getRunRow(runId)
+  }
+
+  resumeRun(runId: ID, actor = "human"): WorkRun {
+    const run = this.getRunRow(runId)
+    const pending = this.store.get("SELECT COUNT(*) AS c FROM decisions WHERE run_id = ? AND state = 'pending'", runId) as any
+    if (run.state === "waiting_decision" || Number(pending?.c ?? 0) > 0) {
+      throw new RoomError("pending_decisions", "Resolve pending human decisions before resuming")
+    }
+    if (run.state === "budget_exhausted" || run.usedWakes >= run.maxAutoWakes) {
+      throw new RoomError("budget_exhausted", "Add budget before resuming; continuing never resets budget")
+    }
+    this.store.run("UPDATE runs SET state = 'running', updated_at = ? WHERE id = ?", this.now(), runId)
+    this.audit(run.roomId, actor, "run.resume", { runId })
+    return this.getRunRow(runId)
+  }
+
+  addBudget(runId: ID, extraWakes: number, actor = "human"): WorkRun {
+    if (!Number.isFinite(extraWakes) || extraWakes <= 0) throw new RoomError("invalid_budget", "extraWakes must be positive")
+    const run = this.getRunRow(runId)
+    const now = this.now()
+    this.store.run(
+      "UPDATE runs SET max_auto_wakes = max_auto_wakes + ?, state = CASE WHEN state = 'budget_exhausted' THEN 'running' ELSE state END, updated_at = ? WHERE id = ?",
+      Math.floor(extraWakes),
+      now,
+      runId,
+    )
+    this.audit(run.roomId, actor, "run.addBudget", { runId, extraWakes })
+    return this.getRunRow(runId)
+  }
+
+  cancelRun(runId: ID, actor = "human"): WorkRun {
+    const run = this.getRunRow(runId)
+    const now = this.now()
+    this.store.transaction(() => {
+      this.store.run("UPDATE runs SET state = 'cancelled', updated_at = ? WHERE id = ?", now, runId)
+      this.store.run("UPDATE deliveries SET state = 'cancelled', updated_at = ? WHERE room_id = ? AND state IN ('queued','admitted','unknown')", now, run.roomId)
+      this.store.run("UPDATE tasks SET state = 'cancelled', updated_at = ? WHERE run_id = ? AND state NOT IN ('done','failed','cancelled')", now, runId)
+      this.store.run("UPDATE decisions SET state = 'cancelled', resolved_at = ? WHERE run_id = ? AND state = 'pending'", now, runId)
+      this.audit(run.roomId, actor, "run.cancel", { runId })
+    })
+    return this.getRunRow(runId)
+  }
+
+  evaluatePolicy(ctx: ActionContext): PolicyResult {
+    return evaluateAction(ctx)
+  }
+
+  // ---------- messages & delivery ----------
+
+  listMessages(roomId: ID, options: { since?: number; limit?: number } = {}): RoomMessage[] {
+    const limit = Math.min(Math.max(options.limit ?? 100, 1), 500)
+    const rows = options.since
+      ? this.store.all("SELECT * FROM messages WHERE room_id = ? AND created_at > ? ORDER BY created_at ASC LIMIT ?", roomId, options.since, limit)
+      : this.store.all("SELECT * FROM (SELECT * FROM messages WHERE room_id = ? ORDER BY created_at DESC LIMIT ?) ORDER BY created_at ASC", roomId, limit)
+    return rows.map((r) => this.mapMessage(r))
+  }
+
+  listDeliveries(roomId?: ID): Delivery[] {
+    const rows = roomId
+      ? this.store.all("SELECT * FROM deliveries WHERE room_id = ? ORDER BY created_at DESC", roomId)
+      : this.store.all("SELECT * FROM deliveries ORDER BY created_at DESC")
+    return rows.map((r) => this.mapDelivery(r))
+  }
+
+  /** Called from the native session.inbox.delivered event; matches the exact inbox item ID. */
+  markDeliveredByInbox(sessionId: string, inboxId: string): number {
+    return this.store.run(
+      "UPDATE deliveries SET state = 'delivered', updated_at = ? WHERE target_session_id = ? AND external_message_id = ? AND state IN ('admitted','unknown')",
+      this.now(),
+      sessionId,
+      inboxId,
+    ).changes
+  }
+
+  markCancelledByInbox(sessionId: string, inboxId: string): number {
+    return this.store.run(
+      "UPDATE deliveries SET state = 'cancelled', updated_at = ? WHERE target_session_id = ? AND external_message_id = ? AND state IN ('queued','admitted','unknown')",
+      this.now(),
+      sessionId,
+      inboxId,
+    ).changes
+  }
+
+  private countChainWakes(roomId: ID, chainId: ID): number {
+    const row = this.store.get("SELECT wake_count FROM chain_wakes WHERE chain_id = ? AND room_id = ?", chainId, roomId) as any
+    return Number(row?.wake_count ?? 0)
+  }
+
+  private reserveWake(roomId: ID, member: RoomMember, chainId: ID, depth: number, humanOrigin: string | null = null): { ok: true; run: WorkRun | null; deliveryId: ID } | { ok: false; reason: string } {
+    const now = this.now()
+    if (humanOrigin) {
+      // Human-initiated wake (decision answer, human @mention) is not an automatic agent wake:
+      // it does not consume the auto-wake budget and still works while a room is paused.
+      const deliveryId = this.id("dlv")
+      this.store.run(
+        `INSERT INTO deliveries (id, room_id, message_id, member_id, target_session_id, reason, state, external_message_id, chain_id, created_at, updated_at)
+         VALUES (?, ?, NULL, ?, ?, ?, 'queued', NULL, ?, ?, ?)`,
+        deliveryId,
+        roomId,
+        member.id,
+        member.agent.sessionId,
+        humanOrigin,
+        chainId,
+        now,
+        now,
+      )
+      return { ok: true, run: this.getActiveRun(roomId) ?? null, deliveryId }
+    }
+    const run = this.ensureRun(roomId)
+    if (run.state === "paused" || run.state === "cancelled" || run.state === "completed" || run.state === "waiting_decision") return { ok: false, reason: `run_${run.state}` }
+    if (run.state === "budget_exhausted") return { ok: false, reason: "budget_exhausted" }
+    if (depth > run.maxChainDepth) return { ok: false, reason: "chain_depth_exceeded" }
+    const chainUsed = this.countChainWakes(roomId, chainId)
+    if (chainUsed >= run.maxChainWakes) return { ok: false, reason: "chain_budget_exhausted" }
+    const isManager = member.role === "manager"
+    const workerLimit = run.maxAutoWakes - run.reservedWakes
+    if (run.usedWakes >= run.maxAutoWakes) return { ok: false, reason: "budget_exhausted" }
+    if (!isManager && run.usedWakes >= workerLimit) return { ok: false, reason: "budget_reserved_for_manager" }
+    const pending = this.store.get(
+      "SELECT COUNT(*) AS c FROM deliveries WHERE member_id = ? AND state IN ('queued','unknown')",
+      member.id,
+    ) as any
+    if (Number(pending?.c ?? 0) >= run.maxPendingPerSession) return { ok: false, reason: "pending_limit" }
+    const inflight = this.store.get(
+      "SELECT COUNT(*) AS c FROM deliveries WHERE room_id = ? AND state IN ('queued','unknown')",
+      roomId,
+    ) as any
+    if (Number(inflight?.c ?? 0) >= run.maxConcurrentWakes) return { ok: false, reason: "concurrency_limit" }
+    const deliveryId = this.id("dlv")
+    this.store.run(
+      `INSERT INTO deliveries (id, room_id, message_id, member_id, target_session_id, reason, state, external_message_id, chain_id, created_at, updated_at)
+       VALUES (?, ?, NULL, ?, ?, ?, 'queued', NULL, ?, ?, ?)`,
+      deliveryId,
+      roomId,
+      member.id,
+      member.agent.sessionId,
+      `auto:${member.role}`,
+      chainId,
+      now,
+      now,
+    )
+    this.store.run("UPDATE runs SET used_wakes = used_wakes + 1, updated_at = ? WHERE id = ?", now, run.id)
+    this.store.run(
+      `INSERT INTO chain_wakes (chain_id, room_id, wake_count) VALUES (?, ?, 1)
+       ON CONFLICT(chain_id, room_id) DO UPDATE SET wake_count = wake_count + 1`,
+      chainId,
+      roomId,
+    )
+    if (this.getRunRow(run.id).usedWakes >= run.maxAutoWakes) {
+      this.store.run("UPDATE runs SET state = 'budget_exhausted', updated_at = ? WHERE id = ?", now, run.id)
+    }
+    return { ok: true, run: this.getRunRow(run.id), deliveryId }
+  }
+
+  private async dispatch(deliveryId: ID, envelopeBase: Omit<DeliveryEnvelope, "deliveryId">): Promise<Delivery> {
+    const row = this.store.get("SELECT * FROM deliveries WHERE id = ?", deliveryId) as any
+    try {
+      const receipt = await this.adapter.deliver({ ...envelopeBase, deliveryId })
+      const state = receipt.state === "queued" ? "admitted" : receipt.state
+      this.store.run(
+        "UPDATE deliveries SET state = ?, external_message_id = ?, updated_at = ? WHERE id = ?",
+        state === "unknown" ? "unknown" : "admitted",
+        receipt.externalMessageId ?? null,
+        this.now(),
+        deliveryId,
+      )
+    } catch (error) {
+      const now = this.now()
+      this.store.run("UPDATE deliveries SET state = 'failed', updated_at = ? WHERE id = ?", now, deliveryId)
+      // Refund the reserved wake so a transport failure does not silently burn budget.
+      if (row && !String(row.reason).startsWith("human")) {
+        this.store.run("UPDATE runs SET used_wakes = MAX(used_wakes - 1, 0), updated_at = ? WHERE room_id = ? AND state NOT IN ('completed','cancelled')", now, row.room_id)
+        this.store.run("UPDATE chain_wakes SET wake_count = MAX(wake_count - 1, 0) WHERE chain_id = ? AND room_id = ?", row.chain_id, row.room_id)
+      }
+    }
+    return this.mapDelivery(this.store.get("SELECT * FROM deliveries WHERE id = ?", deliveryId))
+  }
+
+  private async wakeMembers(
+    roomId: ID,
+    members: RoomMember[],
+    message: RoomMessage,
+    chainId: ID,
+    depth: number,
+    reason: string,
+    render: (member: RoomMember) => string,
+    humanOrigin: string | null = null,
+  ): Promise<{ queued: number; skipped: Array<{ memberId: ID; reason: string }> }> {
+    const skipped: Array<{ memberId: ID; reason: string }> = []
+    const planned: Array<{ deliveryId: ID; member: RoomMember }> = []
+    const humanInitiated = message.senderKind === "human" ? (humanOrigin ?? "human_manual") : null
+    this.store.transaction(() => {
+      for (const member of members) {
+        if (member.leftAt !== null) {
+          skipped.push({ memberId: member.id, reason: "member_inactive" })
+          continue
+        }
+        const res = this.reserveWake(roomId, member, chainId, depth, humanInitiated)
+        if (!res.ok) {
+          skipped.push({ memberId: member.id, reason: res.reason })
+          continue
+        }
+        this.store.run("UPDATE deliveries SET message_id = ? WHERE id = ?", message.id, res.deliveryId)
+        planned.push({ deliveryId: res.deliveryId, member })
+      }
+    })
+    if (skipped.length > 0) {
+      this.store.run(
+        "INSERT INTO messages (id, room_id, sender_kind, sender_member_id, kind, text, targets, expects_reply, chain_id, parent_message_id, depth, artifact_refs, created_at) VALUES (?, ?, 'system', NULL, 'system', ?, '[]', 'no', ?, ?, ?, '[]', ?)",
+        this.id("msg"),
+        roomId,
+        `wake skipped: ${skipped.map((s) => `${s.memberId}=${s.reason}`).join(", ")}`,
+        chainId,
+        message.id,
+        depth,
+        this.now(),
+      )
+    }
+    for (const p of planned) {
+      const text = render(p.member)
+      await this.dispatch(p.deliveryId, {
+        roomId,
+        member: p.member,
+        text,
+        description: `[rooms] ${message.kind} in ${roomId}`,
+        metadata: {
+          source: "opencode-rooms",
+          roomId,
+          messageId: message.id,
+          senderMemberId: message.senderMemberId,
+          chainId,
+        },
+        delivery: "queue",
+      })
+    }
+    return { queued: planned.length, skipped }
+  }
+
+  async sendMessage(input: {
+    roomId: ID
+    senderKind: "human" | "member" | "system"
+    senderMemberId?: ID | null
+    kind?: MessageKind
+    text: string
+    targets?: ID[]
+    expectsReply?: ExpectsReply
+    parentMessageId?: ID | null
+    chainId?: ID | null
+    depth?: number
+    artifactRefs?: ID[]
+    allowMentionAll?: boolean
+    origin?: string
+    passive?: boolean
+  }): Promise<{ message: RoomMessage; deliveries: { queued: number; skipped: Array<{ memberId: ID; reason: string }> } }> {
+    const room = this.getRoomRow(input.roomId)
+    const text = input.text?.trim()
+    if (!text) throw new RoomError("empty_message", "Message text is required")
+    let sender: RoomMember | null = null
+    if (input.senderKind === "member") {
+      if (!input.senderMemberId) throw new RoomError("sender_required", "senderMemberId is required")
+      sender = this.requireActiveMember(input.roomId, input.senderMemberId)
+    }
+    let parent: RoomMessage | undefined
+    if (input.parentMessageId) {
+      const r = this.store.get("SELECT * FROM messages WHERE id = ?", input.parentMessageId)
+      if (!r) throw new RoomError("parent_not_found", "Parent message not found")
+      parent = this.mapMessage(r)
+      if (parent.roomId !== input.roomId) throw new RoomError("parent_room_mismatch", "Parent message is in another room")
+    }
+    let targets = [...new Set(input.targets ?? [])]
+    // A human speaking in the room defaults to "@all": everyone hears it and is woken.
+    // Only an explicit passive note skips waking members.
+    if (input.senderKind === "human" && targets.length === 0 && !input.passive) {
+      targets = this.listMembers(input.roomId).filter((m) => m.id !== input.senderMemberId).map((m) => m.id)
+    }
+    const members: RoomMember[] = []
+    for (const id of targets) {
+      const m = this.requireActiveMember(input.roomId, id)
+      members.push(m)
+    }
+    if (input.senderMemberId && targets.includes(input.senderMemberId)) {
+      throw new RoomError("self_target", "A member cannot wake itself")
+    }
+    if (input.senderKind === "member" && sender && targets.length > 1 && !input.allowMentionAll) {
+      throw new RoomError("mention_all_forbidden", "Agents cannot @all; mention members individually or ask a human")
+    }
+    const chainId = parent?.chainId ?? input.chainId ?? this.id("chain")
+    const depth = parent ? parent.depth + 1 : (input.depth ?? 0)
+    const kind: MessageKind = input.kind ?? (targets.length > 0 ? "mention" : "post")
+    const id = this.id("msg")
+    const now = this.now()
+    this.store.run(
+      `INSERT INTO messages (id, room_id, sender_kind, sender_member_id, kind, text, targets, expects_reply, chain_id, parent_message_id, depth, artifact_refs, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      id,
+      input.roomId,
+      input.senderKind,
+      input.senderMemberId ?? null,
+      kind,
+      text,
+      JSON.stringify(targets),
+      input.expectsReply ?? "if_useful",
+      chainId,
+      input.parentMessageId ?? null,
+      depth,
+      JSON.stringify(input.artifactRefs ?? []),
+      now,
+    )
+    const message = this.mapMessage(this.store.get("SELECT * FROM messages WHERE id = ?", id))
+    let deliveries: { queued: number; skipped: Array<{ memberId: ID; reason: string }> } = { queued: 0, skipped: [] }
+    if (members.length > 0) {
+      const senderName = sender?.name ?? (input.senderKind === "human" ? "human" : "system")
+      deliveries = await this.wakeMembers(
+        input.roomId,
+        members,
+        message,
+        chainId,
+        depth,
+        kind,
+        (m) =>
+          `[Room "${room.name}" | ${senderName} -> @${m.name}${kind === "reply" ? " (reply)" : ""}]\n${text}\n` +
+          `expects_reply: ${message.expectsReply}. Reply with the room tools (room_send / room_task_report); do not send acknowledgements.`,
+        input.senderKind === "human" ? (input.origin ?? "human_manual") : null,
+      )
+    }
+    return { message, deliveries }
+  }
+
+  async postStatus(memberId: ID, roomId: ID, text: string): Promise<RoomMessage> {
+    this.requireActiveMember(roomId, memberId)
+    const res = await this.sendMessage({ roomId, senderKind: "member", senderMemberId: memberId, kind: "status", text, expectsReply: "no" })
+    return res.message
+  }
+
+  // ---------- tasks & reports ----------
+
+  listTasks(roomId: ID, runId?: ID): WorkOrder[] {
+    const rows = runId
+      ? this.store.all("SELECT * FROM tasks WHERE room_id = ? AND run_id = ? ORDER BY created_at", roomId, runId)
+      : this.store.all("SELECT * FROM tasks WHERE room_id = ? ORDER BY created_at", roomId)
+    return rows.map((r) => this.mapTask(r))
+  }
+
+  getTask(taskId: ID): WorkOrder {
+    return this.getTaskRow(taskId)
+  }
+
+  async assignTask(input: {
+    roomId: ID
+    managerMemberId: ID
+    workerMemberId: ID
+    objective: string
+    acceptanceCriteria?: string[]
+    allowedScope?: string[]
+    forbiddenActions?: string[]
+    completionMode?: "passive" | "notify_manager"
+  }): Promise<{ task: WorkOrder; message: RoomMessage; deliveries: { queued: number; skipped: Array<{ memberId: ID; reason: string }> } }> {
+    const manager = this.requireRole(input.roomId, input.managerMemberId, ["manager"])
+    const worker = this.requireActiveMember(input.roomId, input.workerMemberId)
+    if (worker.role !== "worker") throw new RoomError("invalid_worker", "Tasks can only be assigned to workers")
+    if (worker.reportsTo !== manager.id) throw new RoomError("not_report", "Worker does not report to this manager")
+    const run = this.ensureRun(input.roomId)
+    if (run.state !== "running") throw new RoomError("run_not_running", `Run state is ${run.state}`)
+    const activeTasks = this.store.get(
+      `SELECT COUNT(*) AS c FROM tasks WHERE assigned_to_member_id = ? AND state IN ('assigned','running','blocked','waiting_decision','review')`,
+      worker.id,
+    ) as any
+    if (Number(activeTasks?.c ?? 0) >= this.policy.maxActiveTasksPerWorker) {
+      throw new RoomError("worker_busy", "Worker already has an active task")
+    }
+    const objective = input.objective?.trim()
+    if (!objective) throw new RoomError("empty_objective", "Task objective is required")
+    const id = this.id("task")
+    const chainId = this.id("chain")
+    const now = this.now()
+    const task: WorkOrder = {
+      id,
+      roomId: input.roomId,
+      runId: run.id,
+      assignedByMemberId: manager.id,
+      assignedToMemberId: worker.id,
+      objective,
+      acceptanceCriteria: input.acceptanceCriteria ?? [],
+      allowedScope: input.allowedScope ?? [],
+      forbiddenActions: input.forbiddenActions ?? [],
+      state: "assigned",
+      completionMode: input.completionMode ?? "notify_manager",
+      reviewRound: 0,
+      attemptCount: 1,
+      chainId,
+      createdAt: now,
+      updatedAt: now,
+    }
+    this.store.run(
+      `INSERT INTO tasks (id, room_id, run_id, assigned_by_member_id, assigned_to_member_id, objective, acceptance_criteria, allowed_scope, forbidden_actions, state, completion_mode, review_round, attempt_count, chain_id, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'assigned', ?, 0, 1, ?, ?, ?)`,
+      id,
+      input.roomId,
+      run.id,
+      manager.id,
+      worker.id,
+      objective,
+      JSON.stringify(task.acceptanceCriteria),
+      JSON.stringify(task.allowedScope),
+      JSON.stringify(task.forbiddenActions),
+      task.completionMode,
+      chainId,
+      now,
+      now,
+    )
+    const text =
+      `Task ${id} assigned to ${worker.name}.\nObjective: ${objective}\n` +
+      `Acceptance: ${task.acceptanceCriteria.join("; ") || "(none provided)"}\n` +
+      `Allowed scope: ${task.allowedScope.join("; ") || "(task objective only)"}\n` +
+      `Forbidden: ${task.forbiddenActions.join("; ") || "(none stated)"}\n` +
+      `Completion report mode: ${task.completionMode}.\n` +
+      `Report with room_task_report (progress / checkpoint / completed / blocked / decision_needed). Do not send acknowledgements.`
+    const sent = await this.sendMessage({
+      roomId: input.roomId,
+      senderKind: "member",
+      senderMemberId: manager.id,
+      kind: "mention",
+      text,
+      targets: [worker.id],
+      expectsReply: "yes",
+      chainId,
+      depth: 0,
+    })
+    return { task, message: sent.message, deliveries: sent.deliveries }
+  }
+
+  async reportTask(input: { taskId: ID; workerMemberId: ID; type: ReportType; text: string }): Promise<{ report: WorkReport; task: WorkOrder; deliveries: { queued: number; skipped: Array<{ memberId: ID; reason: string }> } }> {
+    const task = this.getTaskRow(input.taskId)
+    const worker = this.requireActiveMember(task.roomId, input.workerMemberId)
+    if (task.assignedToMemberId !== worker.id) throw new RoomError("not_assignee", "Only the assigned worker can report this task")
+    if (["done", "failed", "cancelled"].includes(task.state)) throw new RoomError("task_closed", `Task is already ${task.state}`)
+    const text = input.text?.trim()
+    if (!text) throw new RoomError("empty_report", "Report text is required")
+    const now = this.now()
+    const manager = this.findManagerOf(worker)
+    let nextState: TaskState = task.state
+    let wakeManager = false
+    switch (input.type) {
+      case "progress":
+        nextState = "running"
+        break
+      case "checkpoint":
+        nextState = "running"
+        break
+      case "completed":
+        nextState = "review"
+        wakeManager = task.completionMode === "notify_manager"
+        break
+      case "blocked":
+        nextState = "blocked"
+        wakeManager = true
+        break
+      case "decision_needed":
+        nextState = "blocked"
+        wakeManager = true
+        break
+      case "critical_incident":
+        wakeManager = true
+        break
+    }
+    const reportId = this.id("rep")
+    this.store.run(
+      "INSERT INTO reports (id, room_id, task_id, worker_member_id, manager_member_id, type, text, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+      reportId,
+      task.roomId,
+      task.id,
+      worker.id,
+      manager?.id ?? null,
+      input.type,
+      text,
+      now,
+    )
+    this.store.run("UPDATE tasks SET state = ?, updated_at = ? WHERE id = ?", nextState, now, task.id)
+    let deliveries: { queued: number; skipped: Array<{ memberId: ID; reason: string }> } = { queued: 0, skipped: [] }
+    if (wakeManager && manager) {
+      const sent = await this.sendMessage({
+        roomId: task.roomId,
+        senderKind: "member",
+        senderMemberId: worker.id,
+        kind: "mention",
+        text: `[Task report | ${input.type}] Task ${task.id}: ${text}`,
+        targets: [manager.id],
+        expectsReply: "yes",
+        chainId: task.chainId,
+        depth: 1,
+      })
+      deliveries = sent.deliveries
+    }
+    return {
+      report: this.mapReport(this.store.get("SELECT * FROM reports WHERE id = ?", reportId)),
+      task: this.getTaskRow(task.id),
+      deliveries,
+    }
+  }
+
+  private findManagerOf(worker: RoomMember): RoomMember | null {
+    if (!worker.reportsTo) return null
+    const row = this.store.get("SELECT * FROM members WHERE id = ?", worker.reportsTo)
+    if (!row) return null
+    const m = this.mapMember(row)
+    return m.leftAt === null ? m : null
+  }
+
+  async reviewTask(input: {
+    taskId: ID
+    managerMemberId: ID
+    decision: "approve" | "rework" | "cancel"
+    note?: string
+  }): Promise<{ task: WorkOrder; message: RoomMessage | null; deliveries: { queued: number; skipped: Array<{ memberId: ID; reason: string }> } }> {
+    const task = this.getTaskRow(input.taskId)
+    const manager = this.requireRole(task.roomId, input.managerMemberId, ["manager"])
+    if (["done", "failed", "cancelled"].includes(task.state)) throw new RoomError("task_closed", `Task is already ${task.state}`)
+    const now = this.now()
+    const note = input.note?.trim() ?? ""
+    if (input.decision === "approve") {
+      if (task.state !== "review") throw new RoomError("task_not_in_review", "Only a task in review can be approved")
+      this.store.run("UPDATE tasks SET state = 'done', updated_at = ? WHERE id = ?", now, task.id)
+      return { task: this.getTaskRow(task.id), message: null, deliveries: { queued: 0, skipped: [] } }
+    }
+    if (input.decision === "cancel") {
+      this.store.run("UPDATE tasks SET state = 'cancelled', updated_at = ? WHERE id = ?", now, task.id)
+      return { task: this.getTaskRow(task.id), message: null, deliveries: { queued: 0, skipped: [] } }
+    }
+    // rework
+    if (task.state !== "review" && task.state !== "blocked") throw new RoomError("task_not_reviewable", "Only a completed or blocked task can be sent back for rework")
+    if (task.reviewRound >= this.policy.maxReviewRounds) {
+      throw new RoomError("review_limit", "Automatic rework limit reached; escalate to the human with room_decision_request")
+    }
+    this.store.run(
+      "UPDATE tasks SET state = 'assigned', review_round = review_round + 1, attempt_count = attempt_count + 1, updated_at = ? WHERE id = ?",
+      now,
+      task.id,
+    )
+    const worker = this.getMemberRow(task.assignedToMemberId)
+    const sent = await this.sendMessage({
+      roomId: task.roomId,
+      senderKind: "member",
+      senderMemberId: manager.id,
+      kind: "mention",
+      text: `[Task rework #${task.reviewRound + 1}] Task ${task.id} sent back by ${manager.name}: ${note || "please address the review feedback and re-report"}`,
+      targets: worker.leftAt === null ? [worker.id] : [],
+      expectsReply: "yes",
+      chainId: task.chainId,
+      depth: 1,
+      passive: worker.leftAt !== null,
+    })
+    return { task: this.getTaskRow(task.id), message: sent.message, deliveries: sent.deliveries }
+  }
+
+  listReports(taskId: ID): WorkReport[] {
+    return this.store.all("SELECT * FROM reports WHERE task_id = ? ORDER BY created_at", taskId).map((r) => this.mapReport(r))
+  }
+
+  // ---------- decisions ----------
+
+  async requestDecision(input: {
+    roomId: ID
+    managerMemberId: ID
+    category: DecisionCategory
+    title: string
+    summary: string
+    reasonForEscalation: string
+    impactIfDeferred?: string
+    options: DecisionOption[]
+    recommendedOptionId?: string | null
+    taskIds?: ID[]
+    blockingScope?: "none" | "task" | "dependency_group" | "room"
+    sourceMemberId?: ID
+    test?: PlayerTestPayload | null
+  }): Promise<DecisionRequest> {
+    const member = this.requireActiveMember(input.roomId, input.managerMemberId)
+    const roomRow = this.getRoomRow(input.roomId)
+    const hasManager = !!roomRow.rootManagerMemberId
+    const isPlayerTest = input.category === "player_test"
+    // In a managed room only the Manager may escalate ordinary decisions, but any member
+    // (including a Worker) may submit a player_test request directly: the user must see it.
+    if (hasManager && !isPlayerTest && (member.id !== roomRow.rootManagerMemberId || member.role !== "manager")) {
+      throw new RoomError("forbidden", "This room has a Manager; raise decisions through the Manager instead of submitting them directly")
+    }
+    // Flat room without a Manager (or a managed room whose Manager left): any active member may escalate.
+    const manager = member
+    const run = this.ensureRun(input.roomId)
+    if (isPlayerTest) {
+      if (!input.test || !Array.isArray(input.test.steps) || input.test.steps.length === 0) {
+        throw new RoomError("invalid_test", "player_test requires a test payload with at least one step")
+      }
+      if (input.test.launch && !["url", "command", "file"].includes(input.test.launch.kind)) {
+        throw new RoomError("invalid_test", "launch.kind must be url, command or file")
+      }
+      if (input.test.launch && !input.test.launch.value?.trim()) {
+        throw new RoomError("invalid_test", "launch.value is required when launch is provided")
+      }
+    }
+    if (!input.title?.trim()) throw new RoomError("invalid_decision", "Decision title is required")
+    if (!Array.isArray(input.options) || input.options.length === 0) throw new RoomError("invalid_decision", "At least one option is required")
+    const optionIds = new Set<string>()
+    for (const o of input.options) {
+      if (!o.id || !o.label) throw new RoomError("invalid_option", "Each option needs id and label")
+      if (optionIds.has(o.id)) throw new RoomError("invalid_option", "Duplicate option id")
+      optionIds.add(o.id)
+    }
+    const recommended = input.recommendedOptionId ?? input.options.find((o) => o.recommended)?.id ?? null
+    if (recommended && !optionIds.has(recommended)) throw new RoomError("invalid_option", "recommendedOptionId must match an option")
+    const taskIds = input.taskIds ?? []
+    for (const tid of taskIds) {
+      const t = this.getTaskRow(tid)
+      if (t.roomId !== input.roomId) throw new RoomError("task_room_mismatch", "Decision references a task in another room")
+    }
+    const blockingScope = input.blockingScope ?? "none"
+    const id = this.id("dec")
+    const now = this.now()
+    this.store.transaction(() => {
+      this.store.run(
+        `INSERT INTO decisions (id, room_id, run_id, source_member_id, submitted_by_manager_id, task_ids, category, title, summary, reason_for_escalation, impact_if_deferred, options, recommended_option_id, blocking_scope, state, revision, created_at, resolved_at, test_payload)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', 1, ?, NULL, ?)`,
+        id,
+        input.roomId,
+        run.id,
+        input.sourceMemberId ?? manager.id,
+        manager.id,
+        JSON.stringify(taskIds),
+        input.category,
+        input.title.trim(),
+        input.summary ?? "",
+        input.reasonForEscalation ?? "",
+        input.impactIfDeferred ?? "",
+        JSON.stringify(input.options),
+        recommended,
+        blockingScope,
+        now,
+        input.test ? JSON.stringify(input.test) : null,
+      )
+      if (blockingScope !== "none") {
+        for (const tid of taskIds) {
+          this.store.run("UPDATE tasks SET state = 'waiting_decision', updated_at = ? WHERE id = ?", now, tid)
+        }
+        if (blockingScope === "room" && run.state === "running") {
+          this.store.run("UPDATE runs SET state = 'waiting_decision', updated_at = ? WHERE id = ?", now, run.id)
+        }
+      }
+    })
+    // Record a passive room message; no model wake.
+    await this.sendMessage({
+      roomId: input.roomId,
+      senderKind: "member",
+      senderMemberId: manager.id,
+      kind: "post",
+      text: `[Decision needed] ${input.title.trim()} (${id}) — waiting for human`,
+      expectsReply: "no",
+      chainId: run.id,
+    })
+    return this.getDecisionRow(id)
+  }
+
+  listDecisions(filter: { roomId?: ID; state?: string } = {}): DecisionRequest[] {
+    const clauses: string[] = []
+    const params: unknown[] = []
+    if (filter.roomId) {
+      clauses.push("room_id = ?")
+      params.push(filter.roomId)
+    }
+    if (filter.state) {
+      clauses.push("state = ?")
+      params.push(filter.state)
+    }
+    const where = clauses.length ? `WHERE ${clauses.join(" AND ")}` : ""
+    return this.store.all(`SELECT * FROM decisions ${where} ORDER BY created_at DESC`, ...params).map((r) => this.mapDecision(r))
+  }
+
+  getDecision(decisionId: ID): DecisionRequest {
+    return this.getDecisionRow(decisionId)
+  }
+
+  getResolutionForRequest(requestId: ID): DecisionResolution | undefined {
+    const row = this.store.get("SELECT * FROM resolutions WHERE request_id = ? ORDER BY created_at DESC LIMIT 1", requestId)
+    return row ? this.mapResolution(row) : undefined
+  }
+
+  async resolveDecision(input: {
+    decisionId: ID
+    kind: ResolutionKind
+    selectedOptionId?: string | null
+    instruction?: string | null
+    idempotencyKey: string
+    resolvedBy?: string
+  }): Promise<{ decision: DecisionRequest; resolution: DecisionResolution; duplicate: boolean; deliveries: { queued: number; skipped: Array<{ memberId: ID; reason: string }> } }> {
+    if (!input.idempotencyKey) throw new RoomError("idempotency_required", "idempotencyKey is required")
+    const existing = this.store.get("SELECT * FROM resolutions WHERE idempotency_key = ?", input.idempotencyKey)
+    if (existing) {
+      const resolution = this.mapResolution(existing)
+      if (resolution.requestId !== input.decisionId) {
+        throw new RoomError("idempotency_conflict", "idempotencyKey was already used for a different decision")
+      }
+      return {
+        decision: this.getDecisionRow(resolution.requestId),
+        resolution,
+        duplicate: true,
+        deliveries: { queued: 0, skipped: [] },
+      }
+    }
+    const decision = this.getDecisionRow(input.decisionId)
+    if (decision.state !== "pending") throw new RoomError("decision_not_pending", `Decision is already ${decision.state}`)
+    let selected = input.selectedOptionId ?? null
+    if (input.kind === "select_option") {
+      if (!selected || !decision.options.some((o) => o.id === selected)) throw new RoomError("invalid_option", "selectedOptionId must match an option")
+    } else if (input.kind === "continue") {
+      selected = decision.recommendedOptionId ?? null
+    } else if (input.kind === "new_instruction") {
+      if (!input.instruction?.trim()) throw new RoomError("instruction_required", "instruction is required for new_instruction")
+    }
+    const resolutionId = this.id("res")
+    const now = this.now()
+    const nextState = input.kind === "reject" ? "rejected" : "approved"
+    const resumed: Array<{ taskId: ID; workerId: ID }> = []
+    this.store.transaction(() => {
+      this.store.run(
+        "INSERT INTO resolutions (id, request_id, request_revision, kind, selected_option_id, instruction, resolved_by, idempotency_key, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        resolutionId,
+        decision.id,
+        decision.revision,
+        input.kind,
+        selected,
+        input.instruction ?? null,
+        input.resolvedBy ?? "human",
+        input.idempotencyKey,
+        now,
+      )
+      this.store.run("UPDATE decisions SET state = ?, revision = revision + 1, resolved_at = ? WHERE id = ?", nextState, now, decision.id)
+      const newTaskState: TaskState | null = nextState === "rejected" ? "cancelled" : "assigned"
+      for (const tid of decision.taskIds) {
+        const t = this.getTaskRow(tid)
+        if (t.state === "waiting_decision" && newTaskState) {
+          this.store.run("UPDATE tasks SET state = ?, updated_at = ? WHERE id = ?", newTaskState, now, t.id)
+          if (newTaskState === "assigned") resumed.push({ taskId: t.id, workerId: t.assignedToMemberId })
+        }
+      }
+      if (decision.blockingScope === "room") {
+        const pendingElsewhere = this.store.get("SELECT COUNT(*) AS c FROM decisions WHERE run_id = ? AND state = 'pending'", decision.runId) as any
+        if (Number(pendingElsewhere?.c ?? 0) === 0) {
+          this.store.run("UPDATE runs SET state = 'running', updated_at = ? WHERE id = ? AND state = 'waiting_decision'", now, decision.runId)
+        }
+      }
+    })
+    const run = this.getRunRow(decision.runId)
+    const chosen = decision.options.find((o) => o.id === selected)
+    const resolutionText =
+      `[Decision ${decision.id} resolved by human]\nKind: ${input.kind}\n` +
+      (selected ? `Selected: ${selected}${chosen ? ` (${chosen.label})` : ""}\n` : "") +
+      (input.instruction ? `Instruction: ${input.instruction}\n` : "") +
+      `State: ${nextState}. Continue coordinating within the existing scope and budget.`
+    // Human decision wakes the manager as a new human-initiated chain.
+    const manager = this.getMemberRow(decision.submittedByManagerId)
+    const msg = await this.sendMessage({
+      roomId: decision.roomId,
+      senderKind: "human",
+      kind: "mention",
+      text: resolutionText,
+      targets: manager.leftAt === null ? [manager.id] : [],
+      expectsReply: "yes",
+      chainId: this.id("chain"),
+      depth: 0,
+      origin: "human_decision",
+      // If the submitter has left the room, keep the resolution as a passive record
+      // instead of letting the human-sender default broadcast wake every member.
+      passive: manager.leftAt !== null,
+    })
+    const deliveries = { queued: msg.deliveries.queued, skipped: [...msg.deliveries.skipped] }
+    const woken = new Set<ID>()
+    if (manager.leftAt === null) woken.add(manager.id)
+    // Unblocked tasks: wake their assignees with the human's decision so work actually resumes.
+    for (const r of resumed) {
+      if (woken.has(r.workerId)) continue
+      const worker = this.getMemberRow(r.workerId)
+      if (worker.leftAt !== null) continue
+      woken.add(worker.id)
+      const wmsg = await this.sendMessage({
+        roomId: decision.roomId,
+        senderKind: "human",
+        kind: "mention",
+        text: `[Decision ${decision.id} resolved by human] Task ${r.taskId} is unblocked.\n${resolutionText}`,
+        targets: [worker.id],
+        expectsReply: "yes",
+        chainId: this.id("chain"),
+        depth: 0,
+        origin: "human_decision",
+      })
+      deliveries.queued += wmsg.deliveries.queued
+      deliveries.skipped.push(...wmsg.deliveries.skipped)
+    }
+    void run
+    return {
+      decision: this.getDecisionRow(decision.id),
+      resolution: this.mapResolution(this.store.get("SELECT * FROM resolutions WHERE id = ?", resolutionId)),
+      duplicate: false,
+      deliveries,
+    }
+  }
+
+  // ---------- artifacts ----------
+
+  async publishArtifact(input: { roomId: ID; publisherMemberId: ID; name: string; mimeType?: string; content: string | Uint8Array; description?: string }): Promise<{ artifact: Artifact; message: RoomMessage }> {
+    this.requireActiveMember(input.roomId, input.publisherMemberId)
+    if (!input.name?.trim()) throw new RoomError("invalid_artifact", "Artifact name is required")
+    const bytes = typeof input.content === "string" ? Buffer.from(input.content, "utf8") : Buffer.from(input.content)
+    if (bytes.length > 16 * 1024 * 1024) throw new RoomError("artifact_too_large", "Artifacts are limited to 16 MiB in v0.1")
+    const sha256 = createHash("sha256").update(bytes).digest("hex")
+    const blobDir = join(this.artifactsDir, "blobs")
+    mkdirSync(blobDir, { recursive: true })
+    const blobPath = join(blobDir, sha256)
+    if (!existsSync(blobPath)) writeFileSync(blobPath, bytes)
+    const versionRow = this.store.get("SELECT MAX(version) AS v FROM artifacts WHERE room_id = ? AND name = ?", input.roomId, input.name) as any
+    const version = Number(versionRow?.v ?? 0) + 1
+    const id = this.id("art")
+    const now = this.now()
+    this.store.run(
+      `INSERT INTO artifacts (id, room_id, publisher_member_id, name, mime_type, size_bytes, sha256, description, version, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      id,
+      input.roomId,
+      input.publisherMemberId,
+      input.name,
+      input.mimeType ?? "application/octet-stream",
+      bytes.length,
+      sha256,
+      input.description ?? "",
+      version,
+      now,
+    )
+    const artifact = this.mapArtifact(this.store.get("SELECT * FROM artifacts WHERE id = ?", id))
+    const sent = await this.sendMessage({
+      roomId: input.roomId,
+      senderKind: "member",
+      senderMemberId: input.publisherMemberId,
+      kind: "artifact",
+      text: `Artifact ${artifact.id}: ${artifact.name} (v${artifact.version}, ${artifact.sizeBytes} B, sha256 ${artifact.sha256.slice(0, 12)}…) — ${artifact.description || "no description"}`,
+      artifactRefs: [artifact.id],
+      expectsReply: "no",
+    })
+    return { artifact, message: sent.message }
+  }
+
+  getArtifact(artifactId: ID): Artifact {
+    const row = this.store.get("SELECT * FROM artifacts WHERE id = ?", artifactId)
+    if (!row) throw new RoomError("artifact_not_found", "Artifact not found")
+    return this.mapArtifact(row)
+  }
+
+  listArtifacts(roomId: ID, memberId?: ID): Artifact[] {
+    if (memberId) this.requireActiveMember(roomId, memberId)
+    return this.store.all("SELECT * FROM artifacts WHERE room_id = ? ORDER BY created_at DESC", roomId).map((r) => this.mapArtifact(r))
+  }
+
+  readArtifact(input: { artifactId: ID; memberId: ID; offset?: number; limit?: number }): { artifact: Artifact; offset: number; totalBytes: number; text: string; encoding: "utf8" | "base64" } {
+    const row = this.store.get("SELECT * FROM artifacts WHERE id = ?", input.artifactId)
+    if (!row) throw new RoomError("artifact_not_found", "Artifact not found")
+    const artifact = this.mapArtifact(row)
+    this.requireActiveMember(artifact.roomId, input.memberId)
+    const blobPath = join(this.artifactsDir, "blobs", artifact.sha256)
+    if (!existsSync(blobPath)) throw new RoomError("artifact_blob_missing", "Artifact blob is missing")
+    const bytes = readFileSync(blobPath)
+    const offset = Math.max(0, Math.floor(input.offset ?? 0))
+    const limit = Math.min(Math.max(1, Math.floor(input.limit ?? 8192)), 65536)
+    const slice = bytes.subarray(offset, offset + limit)
+    const looksText = !artifact.mimeType.startsWith("image/") && !artifact.mimeType.startsWith("audio/") && !artifact.mimeType.startsWith("video/") && artifact.mimeType !== "application/octet-stream"
+    if (looksText) {
+      return { artifact, offset, totalBytes: bytes.length, text: slice.toString("utf8"), encoding: "utf8" }
+    }
+    return { artifact, offset, totalBytes: bytes.length, text: slice.toString("base64"), encoding: "base64" }
+  }
+
+  // ---------- views for GUI / RPC ----------
+
+  getRoomState(roomId: ID): Record<string, unknown> {
+    const room = this.getRoomRow(roomId)
+    const run = this.getActiveRun(roomId) ?? null
+    return {
+      room,
+      members: this.listMembers(roomId),
+      messages: this.listMessages(roomId, { limit: 200 }),
+      run,
+      tasks: this.listTasks(roomId, run?.id),
+      decisions: this.listDecisions({ roomId }),
+      artifacts: this.listArtifacts(roomId),
+      deliveries: this.listDeliveries(roomId).slice(0, 100),
+    }
+  }
+
+  listPendingDecisions(): DecisionRequest[] {
+    return this.listDecisions({ state: "pending" })
+  }
+}

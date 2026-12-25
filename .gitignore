@@ -1,0 +1,11 @@
+node_modules/
+.ref/
+.playground/
+data/
+rooms-data/
+*.log
+*.pid
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+*.tgz

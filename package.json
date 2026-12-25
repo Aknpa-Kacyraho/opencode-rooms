@@ -1,0 +1,42 @@
+{
+  "name": "opencode-rooms",
+  "version": "0.2.0",
+  "type": "module",
+  "description": "Room-based collaboration, layered management, player-test requests and decision inbox for OpenCode sessions",
+  "license": "MIT",
+  "author": "Kacyraho",
+  "keywords": [
+    "opencode",
+    "opencode-plugin",
+    "multi-agent",
+    "rooms",
+    "group-chat",
+    "human-in-the-loop"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Aknpa-Kacyraho/opencode-rooms.git"
+  },
+  "homepage": "https://github.com/Aknpa-Kacyraho/opencode-rooms#readme",
+  "bugs": {
+    "url": "https://github.com/Aknpa-Kacyraho/opencode-rooms/issues"
+  },
+  "exports": {
+    ".": "./src/index.ts",
+    "./rpc": "./src/rpc.ts",
+    "./gui-experimental": "./gui/plugin.toml"
+  },
+  "files": ["src", "gui", "docs", "README.md", "LICENSE"],
+  "scripts": {
+    "test": "node --test --experimental-strip-types test/*.test.ts",
+    "typecheck": "tsc --noEmit",
+    "typecheck:gui": "tsc -p gui --noEmit"
+  },
+  "dependencies": {
+    "@opencode/plugin": "2.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "typescript": "^7.1.2"
+  }
+}
