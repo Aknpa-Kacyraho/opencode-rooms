@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.2.8
+
+### Chat usability
+- Every message has a `复制` button that copies the full original text (works around native drag-selection getting stuck on long/scrollable messages).
+- Member messages have a `继续` button that wakes that member with a direct instruction to execute the next step it promised instead of stopping at a plan.
+- Outgoing system briefing adds a rule: never end a turn with a "接下来做/马上继续" promise without executing it; continue in the same turn or use room_test_request / room_decision_request.
+
 ## 0.2.7
 
 ### Lifecycle / hot-reload hardening after GPT review

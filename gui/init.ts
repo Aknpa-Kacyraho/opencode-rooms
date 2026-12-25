@@ -415,6 +415,37 @@ export default plugin.defineWindow((ctx: Any) => {
     }
   }
 
+  async function continueMember(memberId: string, name: string) {
+    if (!selectedRoomId || sending) return
+    sending = true
+    bump()
+    try {
+      const res = await rpc("sendHumanMessage", {
+        roomId: selectedRoomId,
+        text: `请继续你刚才承诺的下一步工作，直接执行工具操作；不要只汇报计划或说“接下来要做”。如果确实需要我测试/决定，请调用 room_test_request / room_decision_request。`,
+        targets: [memberId],
+        expectsReply: "yes",
+      })
+      if (res) {
+        lastError = ""
+        await refresh()
+      }
+    } finally {
+      sending = false
+      bump()
+    }
+  }
+
+  function copyMessage(text: string) {
+    try {
+      System.CopyText(text)
+      Toast.Info("已复制全文", text.length > 60 ? `${text.length} 字` : "")
+    } catch (error) {
+      lastError = `复制失败：${error instanceof Error ? error.message : String(error)}`
+      bump()
+    }
+  }
+
   async function resolveDecision(decisionId: string, kind: string, optionId?: string) {
     if (busy) return
     busy = true
@@ -821,7 +852,30 @@ export default plugin.defineWindow((ctx: Any) => {
           avatar,
           ui.col({ gap: 2, grow: 1, minW: 0 }, [
             groupStart
-              ? ui.row({ gap: 6, align: "center", w: "full" }, [whoNode, ui.text(time, { size: 11, color: "text-weak" }), kindBadge])
+              ? ui.row({ gap: 6, align: "center", w: "full" }, [
+                  whoNode,
+                  ui.text(time, { size: 11, color: "text-weak" }),
+                  kindBadge,
+                  ui.spacer(),
+                  ui.button({
+                    key: `copy-${m.id}`,
+                    text: "复制",
+                    size: "small",
+                    variant: "ghost",
+                    help: "复制这条消息的完整原文",
+                    onPress: view.Handler(() => copyMessage(String(m.text ?? ""))),
+                  }),
+                  senderMember
+                    ? ui.button({
+                        key: `cont-${m.id}`,
+                        text: "继续",
+                        size: "small",
+                        variant: "ghost",
+                        help: `唤醒 ${senderMember.name} 继续刚才承诺的下一步`,
+                        onPress: view.Handler(() => continueMember(senderMember.id, senderMember.name)),
+                      })
+                    : null,
+                ])
               : null,
             notifyLine,
             ui.markdown({ key: `md-${m.id}`, source: displayText, size: "small", selectable: true, highlights: highlights.length ? highlights : undefined }),
