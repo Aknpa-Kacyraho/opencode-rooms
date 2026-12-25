@@ -55,6 +55,7 @@ export interface Room {
   policyVersion: number
   maxHierarchyDepth: number
   createdAt: number
+  archivedAt: number | null
 }
 
 export interface RoomMember {

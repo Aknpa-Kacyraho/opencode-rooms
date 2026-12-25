@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.2.5
+
+### Room lifecycle & many-room UI (after GPT discussion)
+- Rooms gain `archived_at`: `archiveRoom` hides the room, cancels its active run/queued deliveries/pending decisions/active tasks, and rejects new messages/wakes/changes; history, members, tasks, decisions and artifacts are kept. `unarchiveRoom` restores it without restarting old runs.
+- `deleteRoom` only works on archived rooms and transactionally removes their messages, members, tasks, decisions, resolutions, deliveries, reports, artifacts index, runs, chain counters and audit rows (shared blobs kept). Active rooms must be archived first.
+- RPC: `archiveRoom`, `unarchiveRoom`, `deleteRoom`; `overview` now returns `archivedRooms`.
+- GUI: horizontal room chips replaced by a single room selector `{name} ▾` + `＋ 新建`. The selector opens an inline scrollable room list (max height 260; search box appears when there are more than 8 rooms) with active highlight, pending badge and inline-confirm 归档 button. Archived rooms are listed under 查看已归档房间 with 恢复 / 永久删除 (confirm). Archiving the selected room switches to the next active room or the empty state.
+- Tests: 17 passing (added archive/unarchive/delete lifecycle test).
+
 ## 0.2.4
 
 ### Layout redesign after user screenshots / GPT UI review

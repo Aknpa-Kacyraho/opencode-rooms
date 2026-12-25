@@ -91,6 +91,7 @@ export default plugin.defineWindow((ctx: Any) => {
   const changed = ctx.CreateSignal()
 
   const roomNameEditor = ctx.CreateEditor("")
+  const roomSearchEditor = ctx.CreateEditor("")
   const messageEditor = ctx.CreateEditor("")
 
   let overview: Any = { rooms: [], pendingDecisions: [], activeRuns: [] }
@@ -113,6 +114,10 @@ export default plugin.defineWindow((ctx: Any) => {
   let testExits: Record<string, number | undefined> = {}
   let sending = false
   let showNewRoom = false
+  let showRoomList = false
+  let showArchived = false
+  let confirmArchiveId = ""
+  let confirmDeleteId = ""
   let showAllCandidates = false
   let refreshSeq = 0
   let currentDirectory = ""
@@ -256,6 +261,9 @@ export default plugin.defineWindow((ctx: Any) => {
 
   async function selectRoom(roomId: string, targetTab: string = "chat") {
     selectedRoomId = roomId
+    showRoomList = false
+    confirmArchiveId = ""
+    confirmDeleteId = ""
     selectedTargets = {}
     passiveNote = false
     tab = targetTab
@@ -286,6 +294,62 @@ export default plugin.defineWindow((ctx: Any) => {
       showNewRoom = false
       await selectRoom(room.id, "chat")
     } else bump()
+  }
+
+  async function archiveRoom(roomId: string) {
+    if (busy) return
+    busy = true
+    bump()
+    try {
+      const res = await rpc("archiveRoom", { roomId })
+      confirmArchiveId = ""
+      if (res) {
+        lastError = ""
+        showRoomList = false
+        if (selectedRoomId === roomId) {
+          const next = (overview?.rooms ?? []).find((r: Any) => r.id !== roomId)
+          if (next) await selectRoom(next.id)
+          else {
+            selectedRoomId = ""
+            state = null
+            lastSig = ""
+            await refresh()
+          }
+        } else await refresh()
+      }
+    } finally {
+      busy = false
+      bump()
+    }
+  }
+
+  async function unarchiveRoom(roomId: string) {
+    if (busy) return
+    busy = true
+    bump()
+    try {
+      const res = await rpc("unarchiveRoom", { roomId })
+      if (res) lastError = ""
+      await refresh()
+    } finally {
+      busy = false
+      bump()
+    }
+  }
+
+  async function deleteArchivedRoom(roomId: string) {
+    if (busy) return
+    busy = true
+    bump()
+    try {
+      const res = await rpc("deleteRoom", { roomId })
+      confirmDeleteId = ""
+      if (res) lastError = ""
+      await refresh()
+    } finally {
+      busy = false
+      bump()
+    }
   }
 
   async function addMember(sessionId: string, role: "worker" | "manager", title?: string, directory?: string) {
@@ -510,33 +574,138 @@ export default plugin.defineWindow((ctx: Any) => {
   }
 
   function roomBar(view: Any) {
-    const rooms = overview?.rooms ?? []
+    const rooms: Any[] = overview?.rooms ?? []
+    const archived: Any[] = overview?.archivedRooms ?? []
     const pendingByRoom: Record<string, number> = {}
     for (const d of overview?.pendingDecisions ?? []) pendingByRoom[d.roomId] = (pendingByRoom[d.roomId] ?? 0) + 1
-    return ui.col({ w: "full", gap: 6 }, [
-      ui.row({ gap: 6, align: "center", w: "full", scrollX: true }, [
-        ...rooms.map((room: Any) => {
-          const active = room.id === selectedRoomId
-          const pending = pendingByRoom[room.id] ?? 0
-          return ui.button({
-            key: `rtab-${room.id}`,
-            text: `${room.name}${pending > 0 ? ` · ${pending}` : ""}`,
-            size: "small",
-            variant: active ? "primary" : "ghost",
-            help: `${room.mode === "managed" ? "管理模式" : "自由模式"} · 点击切换房间`,
-            onPress: view.Handler(() => {
-              if (!active) void selectRoom(room.id)
+    const current = rooms.find((r: Any) => r.id === selectedRoomId)
+    const query = roomSearchEditor.Text().trim().toLowerCase()
+    const filtered = query ? rooms.filter((r: Any) => String(r.name).toLowerCase().includes(query)) : rooms
+
+    const roomList = showRoomList
+      ? ui.col({ w: "full", gap: 4, px: 8, py: 8, radius: 8, fill: "surface-1", border: "border-weak", borderWidth: 1 }, [
+          rooms.length > 8
+            ? ui.field({ key: "room-search", editor: roomSearchEditor, placeholder: "搜索房间…", size: "small", w: "full" })
+            : null,
+          ui.col({ w: "full", gap: 4, maxH: 260, scrollY: true }, [
+            ...filtered.map((room: Any) => {
+              const active = room.id === selectedRoomId
+              const pending = pendingByRoom[room.id] ?? 0
+              const confirming = confirmArchiveId === room.id
+              return ui.col({ key: `room-row-${room.id}`, w: "full", gap: 4, px: 8, py: 6, radius: 6, fill: active ? "surface-2" : undefined }, [
+                ui.row({ gap: 6, align: "center", w: "full" }, [
+                  ui.box(
+                    {
+                      grow: 1,
+                      minW: 0,
+                      cursor: "pointer",
+                      help: "切换到此房间",
+                      onPress: view.Handler(() => {
+                        showRoomList = false
+                        confirmArchiveId = ""
+                        void selectRoom(room.id)
+                      }),
+                    },
+                    [ui.text(room.name, { size: 13, weight: active ? "semibold" : "regular", color: "text-strong", truncate: true })],
+                  ),
+                  pending > 0 ? ui.badge({ text: `${pending} 待决策`, variant: "warning" }) : null,
+                  ui.text(room.mode === "managed" ? "管理" : "自由", { size: 10, color: "text-weak" }),
+                  confirming
+                    ? null
+                    : ui.button({
+                        key: `arch-${room.id}`,
+                        text: "归档",
+                        size: "small",
+                        variant: "outline",
+                        onPress: () => { confirmArchiveId = room.id; confirmDeleteId = ""; bump() },
+                      }),
+                ]),
+                confirming
+                  ? ui.col({ w: "full", gap: 4 }, [
+                      ui.text("归档后保留历史，但不能再发消息/唤醒，可在已归档中恢复。", { size: 10, color: "text-weak", wrap: true }),
+                      ui.row({ gap: 6, align: "center", w: "full" }, [
+                        ui.button({ text: "取消", size: "small", variant: "ghost", onPress: () => { confirmArchiveId = ""; bump() } }),
+                        ui.button({ text: "确认归档", size: "small", variant: "outline", disabled: busy, onPress: view.Handler(() => archiveRoom(room.id)) }),
+                      ]),
+                    ])
+                  : null,
+              ])
             }),
-          })
+          ]),
+          filtered.length === 0
+            ? ui.text(query ? "没有匹配的房间" : "还没有房间，点「＋ 新建」开始", { size: 11, color: "text-weak" })
+            : null,
+          archived.length > 0
+            ? ui.button({
+                key: "toggle-archived",
+                text: showArchived ? "收起已归档房间" : `查看已归档房间（${archived.length}）`,
+                size: "small",
+                variant: "ghost",
+                onPress: () => { showArchived = !showArchived; bump() },
+              })
+            : null,
+          showArchived
+            ? ui.col({ w: "full", gap: 4 }, [
+                ...archived.map((room: Any) => {
+                  const confirming = confirmDeleteId === room.id
+                  return ui.col({ key: `arch-row-${room.id}`, w: "full", gap: 4, px: 8, py: 6, radius: 6, fill: "surface-2" }, [
+                    ui.row({ gap: 6, align: "center", w: "full" }, [
+                      ui.box({ grow: 1, minW: 0 }, [ui.text(room.name, { size: 12, color: "text-weak", truncate: true })]),
+                      ui.button({ key: `restore-${room.id}`, text: "恢复", size: "small", variant: "outline", onPress: view.Handler(() => unarchiveRoom(room.id)) }),
+                      ui.button({
+                        key: `del-${room.id}`,
+                        text: "永久删除",
+                        size: "small",
+                        variant: "outline",
+                        onPress: () => { confirmDeleteId = room.id; confirmArchiveId = ""; bump() },
+                      }),
+                    ]),
+                    confirming
+                      ? ui.col({ w: "full", gap: 4 }, [
+                          ui.text("永久删除该房间所有消息/成员/任务/决策，无法恢复。", { size: 10, color: "status-danger", wrap: true }),
+                          ui.row({ gap: 6, align: "center", w: "full" }, [
+                            ui.button({ text: "取消", size: "small", variant: "ghost", onPress: () => { confirmDeleteId = ""; bump() } }),
+                            ui.button({ text: "确认永久删除", size: "small", variant: "outline", disabled: busy, onPress: view.Handler(() => deleteArchivedRoom(room.id)) }),
+                          ]),
+                        ])
+                      : null,
+                  ])
+                }),
+              ])
+            : null,
+        ])
+      : null
+
+    return ui.col({ w: "full", gap: 6 }, [
+      ui.row({ gap: 6, align: "center", w: "full" }, [
+        ui.button({
+          key: "room-selector",
+          text: `${current?.name ?? "选择房间"} ▾`,
+          size: "small",
+          variant: "outline",
+          grow: 1,
+          help: "切换 / 归档 / 删除房间",
+          onPress: () => {
+            showRoomList = !showRoomList
+            showNewRoom = false
+            confirmArchiveId = ""
+            confirmDeleteId = ""
+            bump()
+          },
         }),
         ui.button({
           key: "new-room-toggle",
           text: showNewRoom ? "收起" : "＋ 新建",
           size: "small",
           variant: "outline",
-          onPress: () => { showNewRoom = !showNewRoom; bump() },
+          onPress: () => {
+            showNewRoom = !showNewRoom
+            showRoomList = false
+            bump()
+          },
         }),
       ]),
+      roomList,
       showNewRoom
         ? ui.col({ w: "full", gap: 6, px: 8, py: 8, radius: 8, fill: "surface-1", border: "border-weak", borderWidth: 1 }, [
             ui.field({ key: "room-name", editor: roomNameEditor, placeholder: "房间名称", size: "small", w: "full" }),
@@ -1105,11 +1274,16 @@ export default plugin.defineWindow((ctx: Any) => {
       const version = [
         changed.Version(),
         roomNameEditor.Version(),
+        roomSearchEditor.Version(),
         messageEditor.Version(),
         selectedRoomId,
         tab,
         newRoomMode,
         showNewRoom,
+        showRoomList,
+        showArchived,
+        confirmArchiveId,
+        confirmDeleteId,
         showAllCandidates,
         passiveNote,
         sending,
@@ -1119,6 +1293,7 @@ export default plugin.defineWindow((ctx: Any) => {
         JSON.stringify(selectedTargets),
         props.sessionId,
         overview?.rooms?.length ?? 0,
+        (overview?.archivedRooms ?? []).map((r: Any) => r.id).join(","),
         state?.messages?.length ?? 0,
         state?.decisions?.length ?? 0,
         state?.members?.length ?? 0,

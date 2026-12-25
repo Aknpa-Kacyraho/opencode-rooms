@@ -99,6 +99,7 @@ export class RoomService {
       policyVersion: r.policy_version,
       maxHierarchyDepth: r.max_hierarchy_depth,
       createdAt: r.created_at,
+      archivedAt: r.archived_at ?? null,
     }
   }
 
@@ -327,7 +328,61 @@ export class RoomService {
   }
 
   listRooms(): Room[] {
-    return this.store.all("SELECT * FROM rooms ORDER BY created_at DESC").map((r) => this.mapRoom(r))
+    return this.store.all("SELECT * FROM rooms WHERE archived_at IS NULL ORDER BY created_at DESC").map((r) => this.mapRoom(r))
+  }
+
+  listArchivedRooms(): Room[] {
+    return this.store.all("SELECT * FROM rooms WHERE archived_at IS NOT NULL ORDER BY archived_at DESC").map((r) => this.mapRoom(r))
+  }
+
+  private requireWritableRoom(roomId: ID): Room {
+    const room = this.getRoomRow(roomId)
+    if (room.archivedAt !== null) throw new RoomError("room_archived", "This room is archived; restore it before making changes")
+    return room
+  }
+
+  /** Archive a room: hide it from the active list, stop its run and queued deliveries, keep all history. */
+  async archiveRoom(roomId: ID, actor = "human"): Promise<Room> {
+    this.getRoomRow(roomId)
+    const now = this.now()
+    this.store.transaction(() => {
+      this.store.run("UPDATE rooms SET archived_at = ? WHERE id = ? AND archived_at IS NULL", now, roomId)
+      this.store.run("UPDATE deliveries SET state = 'cancelled', updated_at = ? WHERE room_id = ? AND state IN ('queued','admitted','unknown')", now, roomId)
+      this.store.run("UPDATE runs SET state = 'cancelled', updated_at = ? WHERE room_id = ? AND state NOT IN ('completed','cancelled')", now, roomId)
+      this.store.run("UPDATE tasks SET state = 'cancelled', updated_at = ? WHERE room_id = ? AND state NOT IN ('done','failed','cancelled')", now, roomId)
+      this.store.run("UPDATE decisions SET state = 'cancelled', resolved_at = ? WHERE room_id = ? AND state = 'pending'", now, roomId)
+      this.audit(roomId, actor, "room.archive")
+    })
+    return this.getRoomRow(roomId)
+  }
+
+  async unarchiveRoom(roomId: ID, actor = "human"): Promise<Room> {
+    const room = this.getRoomRow(roomId)
+    if (room.archivedAt === null) return room
+    this.store.run("UPDATE rooms SET archived_at = NULL WHERE id = ?", roomId)
+    this.audit(roomId, actor, "room.unarchive")
+    return this.getRoomRow(roomId)
+  }
+
+  /** Permanently delete an archived room and its collaboration data. Shared artifact blobs are left in place. */
+  async deleteRoom(roomId: ID, actor = "human"): Promise<{ deleted: true; roomId: ID }> {
+    const room = this.getRoomRow(roomId)
+    if (room.archivedAt === null) throw new RoomError("room_not_archived", "Archive the room before permanently deleting it")
+    this.store.transaction(() => {
+      this.store.run("DELETE FROM resolutions WHERE request_id IN (SELECT id FROM decisions WHERE room_id = ?)", roomId)
+      this.store.run("DELETE FROM reports WHERE room_id = ?", roomId)
+      this.store.run("DELETE FROM tasks WHERE room_id = ?", roomId)
+      this.store.run("DELETE FROM decisions WHERE room_id = ?", roomId)
+      this.store.run("DELETE FROM deliveries WHERE room_id = ?", roomId)
+      this.store.run("DELETE FROM messages WHERE room_id = ?", roomId)
+      this.store.run("DELETE FROM artifacts WHERE room_id = ?", roomId)
+      this.store.run("DELETE FROM members WHERE room_id = ?", roomId)
+      this.store.run("DELETE FROM runs WHERE room_id = ?", roomId)
+      this.store.run("DELETE FROM chain_wakes WHERE room_id = ?", roomId)
+      this.store.run("DELETE FROM management_audit WHERE room_id = ?", roomId)
+      this.store.run("DELETE FROM rooms WHERE id = ?", roomId)
+    })
+    return { deleted: true, roomId }
   }
 
   getRoom(roomId: ID): Room {
@@ -474,7 +529,7 @@ export class RoomService {
   }
 
   startRun(roomId: ID, objective: string, overrides: Partial<RoomPolicy> = {}, actor = "human"): WorkRun {
-    const room = this.getRoomRow(roomId)
+    const room = this.requireWritableRoom(roomId)
     const active = this.getActiveRun(roomId)
     if (active) throw new RoomError("run_active", `Room ${roomId} already has an active run ${active.id}`)
     const p = { ...this.policy, ...overrides }
@@ -514,6 +569,7 @@ export class RoomService {
   }
 
   private ensureRun(roomId: ID): WorkRun {
+    this.requireWritableRoom(roomId)
     const active = this.getActiveRun(roomId)
     if (active) return active
     const anyRun = this.store.get("SELECT id FROM runs WHERE room_id = ? LIMIT 1", roomId)
@@ -833,7 +889,7 @@ export class RoomService {
     origin?: string
     passive?: boolean
   }): Promise<{ message: RoomMessage; deliveries: { queued: number; skipped: Array<{ memberId: ID; reason: string }> } }> {
-    const room = this.getRoomRow(input.roomId)
+    const room = this.requireWritableRoom(input.roomId)
     const text = input.text?.trim()
     if (!text) throw new RoomError("empty_message", "Message text is required")
     let sender: RoomMember | null = null
@@ -1033,6 +1089,7 @@ export class RoomService {
 
   async reportTask(input: { taskId: ID; workerMemberId: ID; type: ReportType; text: string }): Promise<{ report: WorkReport; task: WorkOrder; deliveries: { queued: number; skipped: Array<{ memberId: ID; reason: string }> } }> {
     const task = this.getTaskRow(input.taskId)
+    this.requireWritableRoom(task.roomId)
     const worker = this.requireActiveMember(task.roomId, input.workerMemberId)
     if (task.assignedToMemberId !== worker.id) throw new RoomError("not_assignee", "Only the assigned worker can report this task")
     if (["done", "failed", "cancelled"].includes(task.state)) throw new RoomError("task_closed", `Task is already ${task.state}`)
@@ -1117,6 +1174,7 @@ export class RoomService {
     note?: string
   }): Promise<{ task: WorkOrder; message: RoomMessage | null; deliveries: { queued: number; skipped: Array<{ memberId: ID; reason: string }> } }> {
     const task = this.getTaskRow(input.taskId)
+    this.requireWritableRoom(task.roomId)
     const manager = this.requireRole(task.roomId, input.managerMemberId, ["manager"])
     if (["done", "failed", "cancelled"].includes(task.state)) throw new RoomError("task_closed", `Task is already ${task.state}`)
     const now = this.now()
@@ -1189,7 +1247,7 @@ export class RoomService {
     test?: PlayerTestPayload | null
   }): Promise<DecisionRequest> {
     const member = this.requireActiveMember(input.roomId, input.managerMemberId)
-    const roomRow = this.getRoomRow(input.roomId)
+    const roomRow = this.requireWritableRoom(input.roomId)
     const hasManager = !!roomRow.rootManagerMemberId
     const isPlayerTest = input.category === "player_test"
     // In a managed room only the Manager may escalate ordinary decisions, but any member
@@ -1434,6 +1492,7 @@ export class RoomService {
   // ---------- artifacts ----------
 
   async publishArtifact(input: { roomId: ID; publisherMemberId: ID; name: string; mimeType?: string; content: string | Uint8Array; description?: string }): Promise<{ artifact: Artifact; message: RoomMessage }> {
+    this.requireWritableRoom(input.roomId)
     this.requireActiveMember(input.roomId, input.publisherMemberId)
     if (!input.name?.trim()) throw new RoomError("invalid_artifact", "Artifact name is required")
     const bytes = typeof input.content === "string" ? Buffer.from(input.content, "utf8") : Buffer.from(input.content)

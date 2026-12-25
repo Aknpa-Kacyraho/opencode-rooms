@@ -39,7 +39,8 @@ CREATE TABLE IF NOT EXISTS rooms (
   hierarchy_version INTEGER NOT NULL DEFAULT 1,
   policy_version INTEGER NOT NULL DEFAULT 1,
   max_hierarchy_depth INTEGER NOT NULL DEFAULT 1,
-  created_at INTEGER NOT NULL
+  created_at INTEGER NOT NULL,
+  archived_at INTEGER
 );
 
 CREATE TABLE IF NOT EXISTS members (
@@ -221,6 +222,10 @@ export class RoomStore {
     const deliveryCols = db.prepare("PRAGMA table_info(deliveries)").all() as Array<{ name?: string }>
     if (!deliveryCols.some((c) => c.name === "run_id")) {
       db.exec("ALTER TABLE deliveries ADD COLUMN run_id TEXT")
+    }
+    const roomCols = db.prepare("PRAGMA table_info(rooms)").all() as Array<{ name?: string }>
+    if (!roomCols.some((c) => c.name === "archived_at")) {
+      db.exec("ALTER TABLE rooms ADD COLUMN archived_at INTEGER")
     }
     return store
   }

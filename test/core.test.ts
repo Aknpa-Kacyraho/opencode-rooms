@@ -664,6 +664,41 @@ test("player_test: a managed Worker can submit a test request directly; resoluti
   }
 })
 
+test("deleteRoom removes the room and all its collaboration data without touching other rooms", async () => {
+  const t = await setup()
+  try {
+    const a = await managedRoom(t.service)
+    const b = await t.service.createRoom({ name: "keep me", mode: "flat" })
+    await t.service.addMember(b.id, { runtime: "opencode", sessionId: "ses_keep" }, { name: "keep" })
+    await t.service.sendMessage({ roomId: b.id, senderKind: "human", text: "hello", passive: true })
+    const assigned = await t.service.assignTask({ roomId: a.room.id, managerMemberId: a.manager.id, workerMemberId: a.workerA.id, objective: "x" })
+    await t.service.reportTask({ taskId: assigned.task.id, workerMemberId: a.workerA.id, type: "blocked", text: "b" })
+    const art = await t.service.publishArtifact({ roomId: a.room.id, publisherMemberId: a.workerA.id, name: "f.txt", content: "hi" })
+    // Active rooms must be archived before permanent deletion.
+    await assert.rejects(() => t.service.deleteRoom(a.room.id), /room_not_archived/)
+    const archived = await t.service.archiveRoom(a.room.id)
+    assert.ok(archived.archivedAt !== null)
+    assert.equal(t.service.listRooms().some((r) => r.id === a.room.id), false)
+    assert.ok(t.service.listArchivedRooms().some((r) => r.id === a.room.id))
+    await assert.rejects(() => t.service.sendMessage({ roomId: a.room.id, senderKind: "human", text: "hi" }), /room_archived/)
+    assert.equal(t.service.listMessages(a.room.id).length > 0, true, "archive keeps history")
+    const res = await t.service.deleteRoom(a.room.id)
+    assert.equal(res.deleted, true)
+    assert.deepEqual(t.service.listRooms().map((r) => r.id), [b.id])
+    assert.equal(t.service.listMessages(a.room.id).length, 0)
+    assert.equal(t.service.listMembers(a.room.id).length, 0)
+    assert.equal(t.service.listTasks(a.room.id).length, 0)
+    assert.equal(t.service.listDecisions({ roomId: a.room.id }).length, 0)
+    assert.throws(() => t.service.getArtifact(art.artifact.id), /artifact_not_found/)
+    // other room untouched
+    assert.equal(t.service.listMessages(b.id).length, 1)
+    assert.equal(t.service.listMembers(b.id).length, 1)
+    await assert.rejects(() => t.service.deleteRoom(a.room.id), /room_not_found/)
+  } finally {
+    t.cleanup()
+  }
+})
+
 test("policy gate: directions, budgets, cross-project, and dangerous actions require human or are denied", () => {
   assert.equal(evaluateAction({ actorRole: "manager", action: "task.assign" }), "allow")
   assert.equal(evaluateAction({ actorRole: "manager", action: "budget.increase" }), "deny")

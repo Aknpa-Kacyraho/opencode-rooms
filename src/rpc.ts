@@ -39,6 +39,18 @@ export const RoomsRpc = Rpc.define({
       input: { type: "object", properties: { roomId: str, memberId: str, token: str }, required: ["roomId", "memberId"], additionalProperties: false },
       output: anyObject,
     },
+    deleteRoom: {
+      input: { type: "object", properties: { roomId: str, token: str }, required: ["roomId"], additionalProperties: false },
+      output: anyObject,
+    },
+    archiveRoom: {
+      input: { type: "object", properties: { roomId: str, token: str }, required: ["roomId"], additionalProperties: false },
+      output: anyObject,
+    },
+    unarchiveRoom: {
+      input: { type: "object", properties: { roomId: str, token: str }, required: ["roomId"], additionalProperties: false },
+      output: anyObject,
+    },
     setManager: {
       input: { type: "object", properties: { roomId: str, memberId: str, token: str }, required: ["roomId", "memberId"], additionalProperties: false },
       output: anyObject,

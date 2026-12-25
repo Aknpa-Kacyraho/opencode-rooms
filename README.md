@@ -94,7 +94,14 @@ npm install
 
 ### RPC（`rooms`）
 
-`overview`, `getRoomState`, `createRoom`, `addMember`, `removeMember`, `setManager`, `startRun`, `pauseRun`, `resumeRun`, `addBudget`, `cancelRun`, `sendHumanMessage`, `listDecisions`, `resolveDecision`。
+`overview`, `getRoomState`, `createRoom`, `deleteRoom`, `archiveRoom`, `unarchiveRoom`, `addMember`, `removeMember`, `setManager`, `startRun`, `pauseRun`, `resumeRun`, `addBudget`, `cancelRun`, `sendHumanMessage`, `listDecisions`, `resolveDecision`。
+
+## 房间很多时
+
+- 顶部只显示当前房间选择器 `{房间名} ▾` + `＋ 新建`，不再横向堆房间 chip。
+- 点选择器展开内联房间列表（最高 260，可滚动；房间超过 8 个时出现搜索框）；当前房间高亮，点名字切换。
+- 每行可 **归档**（行内确认）：归档后保留历史/成员/任务/决策，但不能再发消息或唤醒；活动 run/待决策/任务会被安全取消。已归档房间在列表底部「查看已归档房间」里，可 **恢复**。
+- 已归档房间可 **永久删除**（二次确认，事务级联删除该房间的消息、成员、任务、决策、产物索引；共享 blob 暂不删）。活跃房间必须先归档才能永久删除。
 
 ## 数据与配置
 

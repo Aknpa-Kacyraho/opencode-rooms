@@ -509,6 +509,7 @@ export default Plugin.define({
           const rooms = service.listRooms()
           return {
             rooms,
+            archivedRooms: service.listArchivedRooms(),
             pendingDecisions: service.listPendingDecisions(),
             activeRuns: rooms.map((r) => service.getActiveRun(r.id)).filter(Boolean),
           }
@@ -532,6 +533,18 @@ export default Plugin.define({
         removeMember: async (input: any) => {
           assertAdmin(input)
           return service.removeMember(input.roomId, input.memberId, "human")
+        },
+        deleteRoom: async (input: any) => {
+          assertAdmin(input)
+          return service.deleteRoom(input.roomId, "human")
+        },
+        archiveRoom: async (input: any) => {
+          assertAdmin(input)
+          return service.archiveRoom(input.roomId, "human")
+        },
+        unarchiveRoom: async (input: any) => {
+          assertAdmin(input)
+          return service.unarchiveRoom(input.roomId, "human")
         },
         setManager: async (input: any) => {
           assertAdmin(input)
