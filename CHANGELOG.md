@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.2
+
+### GUI connection error recovery
+- The Rooms panel now clears a transient connection banner (`RPC overview 失败` / `RPC getRoomState 失败`) on the next successful background poll, so a brief RPC unavailability during plugin hot-reload no longer leaves a stale error box until manually dismissed/refreshed. Action errors (e.g. failed archive/decision) still stay until dismissed or the action succeeds.
+
 ## 0.3.1
 
 ### Stage lifecycle & liveness hardening

@@ -233,21 +233,36 @@ export default plugin.defineWindow((ctx: Any) => {
 
   async function refresh(roomId: string = selectedRoomId, force = false) {
     const seq = ++refreshSeq
+    let errorCleared = false
     const ov = await rpc("overview")
     if (seq !== refreshSeq) return
     if (!ov) return
+    // A successful poll clears a stale connection banner (e.g. shown during plugin hot-reload).
+    if (lastError.startsWith("RPC overview 失败")) {
+      lastError = ""
+      errorCleared = true
+    }
     overview = ov
     let nextState = state
     if (roomId) {
       const s = await rpc("getRoomState", { roomId })
       if (seq !== refreshSeq || roomId !== selectedRoomId) return
-      if (s) nextState = s
+      if (s) {
+        nextState = s
+        if (lastError.startsWith("RPC getRoomState 失败")) {
+          lastError = ""
+          errorCleared = true
+        }
+      }
     } else {
       nextState = null
     }
     if (roomId !== selectedRoomId) return
     const sig = JSON.stringify([overview, nextState])
-    if (!force && sig === lastSig) return
+    if (!force && sig === lastSig) {
+      if (errorCleared) bump()
+      return
+    }
     lastSig = sig
     state = nextState
     cleanupTestTerminals(nextState)
