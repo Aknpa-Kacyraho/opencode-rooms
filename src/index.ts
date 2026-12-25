@@ -33,9 +33,6 @@ interface PluginContextLike {
   event: { subscribe: (options?: any) => AsyncIterable<any> }
 }
 
-const instances = globalThis as unknown as { __opencodeRooms?: Map<string, Promise<RoomService>> }
-if (!instances.__opencodeRooms) instances.__opencodeRooms = new Map()
-
 function dataDirFor(options: Record<string, unknown> | undefined): string {
   if (process.env.OPENCODE_ROOMS_DATA) return process.env.OPENCODE_ROOMS_DATA
   if (typeof options?.dataDir === "string" && options.dataDir.trim()) return options.dataDir
@@ -44,15 +41,11 @@ function dataDirFor(options: Record<string, unknown> | undefined): string {
 
 async function openService(ctx: PluginContextLike): Promise<RoomService> {
   const dir = dataDirFor(ctx.options)
-  const existing = instances.__opencodeRooms!.get(dir)
-  if (existing) return existing
-  const promise = (async () => {
-    const store = await RoomStore.open(join(dir, "rooms.sqlite"))
-    const adapter = new OpenCodeAdapter(ctx.session as any)
-    return new RoomService(store, adapter, { artifactsDir: join(dir, "artifacts") })
-  })()
-  instances.__opencodeRooms!.set(dir, promise)
-  return promise
+  // Always open a fresh service for this plugin load. Caching the instance across hot reloads
+  // would keep old class methods and an old schema connection alive after code/config changes.
+  const store = await RoomStore.open(join(dir, "rooms.sqlite"))
+  const adapter = new OpenCodeAdapter(ctx.session as any)
+  return new RoomService(store, adapter, { artifactsDir: join(dir, "artifacts") })
 }
 
 function json(data: unknown): { content: string } {
@@ -697,6 +690,9 @@ export default Plugin.define({
 
     return () => {
       controller.abort()
+      try {
+        service.store.close()
+      } catch {}
     }
   },
 })

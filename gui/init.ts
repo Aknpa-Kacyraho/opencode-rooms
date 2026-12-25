@@ -168,7 +168,8 @@ export default plugin.defineWindow((ctx: Any) => {
     try {
       const res = await Server.RpcAsync("rooms", method, input)
       if (!res.ok) {
-        lastError = res.error || res.text || `RPC ${method} failed (${res.status})`
+        const detail = res.json?.message || res.json?.error || res.text
+        lastError = `RPC ${method} 失败（${res.status}）${detail ? ": " + String(detail).slice(0, 200) : res.error ? ": " + res.error : ""}`
         bump()
         return null
       }

@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.6
+
+### Fixed
+- Hot reload: server plugin no longer caches the RoomService instance in `globalThis` across plugin reloads. The cache kept old service class methods and an old SQLite connection alive, so new RPC handlers (e.g. `overview` calling `listArchivedRooms`) failed with "RPC call failed" until a full server restart. Each plugin load now opens a fresh store/service, runs additive migrations, and closes its store on unload.
+- GUI RPC errors now include the method name, HTTP status and server message instead of a bare "RPC call failed".
+
 ## 0.2.5
 
 ### Room lifecycle & many-room UI (after GPT discussion)
