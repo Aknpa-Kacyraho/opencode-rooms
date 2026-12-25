@@ -84,9 +84,9 @@ export default plugin.defineWindow((ctx: Any) => {
   const Layout = ctx.GetService("Layout")
   const Tabs = ctx.GetService("Tabs")
   const Toast = ctx.GetService("Toast")
-  const Notifications = ctx.GetService("Notifications")
   const System = ctx.GetService("System")
   const Terminal = ctx.GetService("Terminal")
+  const Process = ctx.GetService("Process")
   const App = ctx.GetService("App")
   const changed = ctx.CreateSignal()
 
@@ -194,23 +194,20 @@ export default plugin.defineWindow((ctx: Any) => {
     for (const d of pending) {
       if (knownPending[d.id]) continue
       const isTest = d.category === "player_test"
+      const room = (overview.rooms ?? []).find((r: Any) => r.id === d.roomId)
+      const openDecision = () => {
+        void selectRoom(d.roomId, "decisions")
+        try {
+          Layout.OpenPanel("rooms")
+        } catch {}
+      }
       try {
-        Toast.Info(isTest ? "请玩家测试" : "Rooms：待你决定", d.title)
-      } catch {}
-      try {
-        const room = (overview.rooms ?? []).find((r: Any) => r.id === d.roomId)
-        Notifications.Notify({
-          id: `rooms-dec-${d.id}`,
-          title: isTest ? "Rooms：请测试" : "Rooms：待你决定",
-          body: `${room?.name ? room.name + " · " : ""}${d.title}`,
+        Toast.Show({
+          title: isTest ? "请玩家测试" : "Rooms：待你决定",
+          description: `${room?.name ? room.name + " · " : ""}${d.title}`,
           variant: "default",
-          sound: true,
-          onClick: () => {
-            void selectRoom(d.roomId, "decisions")
-            try {
-              Layout.OpenPanel("rooms")
-            } catch {}
-          },
+          duration: 10,
+          actions: [{ label: "查看", run: openDecision }],
         })
       } catch {}
     }
@@ -537,10 +534,27 @@ export default plugin.defineWindow((ctx: Any) => {
       return
     }
     if (launch.kind === "file") {
+      const path = launch.value
+      let opened = false
       try {
-        if (!System.OpenPath(launch.value)) System.Reveal(launch.value)
-      } catch {
-        copyTestLaunch(launch.value)
+        opened = !!System.OpenPath(path)
+      } catch {}
+      // OpenPath is confined to the active workspace; a member's build may live in another workspace.
+      if (!opened && /\.(exe|bat|cmd|ps1|sh|app)$/i.test(path)) {
+        try {
+          const dir = path.replace(/[\\/][^\\/]+$/, "")
+          Process.Spawn({ program: path, cwd: dir || undefined, detached: true })
+          opened = true
+          Toast.Info("已启动", path)
+        } catch {}
+      }
+      if (!opened) {
+        try {
+          System.Reveal(path)
+          Toast.Info("已在文件管理器中定位", path)
+        } catch {
+          copyTestLaunch(path)
+        }
       }
       return
     }

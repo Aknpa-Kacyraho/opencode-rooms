@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.2.11
+
+### Test launch & notification fixes
+- Player-test notifications now use a single actionable Toast with a `查看` button (opens the room's 待决策 tab); removed the duplicate unclickable toast/desktop pair.
+- `打开文件` for executable test files (.exe/.bat/.cmd/.ps1/.sh/.app) now falls back to `Process.Spawn({ detached: true })` when `System.OpenPath` refuses a path outside the active workspace, so a member's build in another workspace actually launches. Non-executables fall back to Reveal in Explorer, then copy.
+- GUI plugin adds the `process` capability (Desktop will ask to approve it on reload).
+
 ## 0.2.10
 
 ### UI clarity & workspace/version alignment

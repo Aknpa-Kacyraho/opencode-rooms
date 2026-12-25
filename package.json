@@ -1,6 +1,6 @@
 {
   "name": "opencode-rooms",
-  "version": "0.2.10",
+  "version": "0.2.11",
   "type": "module",
   "description": "Room-based collaboration, layered management, player-test requests and decision inbox for OpenCode sessions",
   "license": "MIT",

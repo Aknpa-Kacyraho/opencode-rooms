@@ -1,8 +1,8 @@
 #:schema ../node_modules/@opencode/plugin/gui-experimental/plugin.schema.json
 id = "rooms"
 name = "Rooms"
-version = "0.2.10"
+version = "0.2.11"
 contract = "1.22"
 entry = "init.ts"
 description = "Room chat, layered management and human decision inbox for OpenCode sessions"
-capabilities = ["server-rpc", "terminal"]
+capabilities = ["server-rpc", "terminal", "process"]
