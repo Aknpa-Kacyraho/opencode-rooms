@@ -44,6 +44,29 @@ function downgradeHeadings(text: string): string {
   return String(text ?? "").replace(/^[ \t]*#{1,6}[ \t]+(.+?)[ \t]*#*[ \t]*$/gm, "**$1**")
 }
 
+function taskStateLabel(state: string): string {
+  switch (state) {
+    case "assigned":
+      return "已指派"
+    case "running":
+      return "进行中"
+    case "blocked":
+      return "阻塞"
+    case "waiting_decision":
+      return "待决策"
+    case "review":
+      return "待审核"
+    case "done":
+      return "完成"
+    case "failed":
+      return "失败"
+    case "cancelled":
+      return "已取消"
+    default:
+      return state
+  }
+}
+
 export default plugin.defineWindow((ctx: Any) => {
   const Server = ctx.GetService("Server")
   const Sessions = ctx.GetService("Sessions")
@@ -80,6 +103,24 @@ export default plugin.defineWindow((ctx: Any) => {
 
   function bump() {
     changed.Fire()
+  }
+
+  function memberStatus(m: Any): { busy: boolean; label: string; detail: string } {
+    let busy = false
+    try {
+      busy = !!Sessions.Get(m.agent?.sessionId)?.busy
+    } catch {}
+    const activeStates = ["assigned", "running", "blocked", "waiting_decision", "review"]
+    const task = (state?.tasks ?? []).find((t: Any) => t.assignedToMemberId === m.id && activeStates.includes(t.state))
+    const statusMessages = (state?.messages ?? []).filter((msg: Any) => msg.senderMemberId === m.id && msg.kind === "status")
+    const lastStatus = statusMessages.length ? statusMessages[statusMessages.length - 1] : null
+    if (busy) {
+      const detail = task ? `${taskStateLabel(task.state)} · ${task.objective}` : lastStatus ? lastStatus.text : "运行中"
+      return { busy: true, label: "执行中", detail }
+    }
+    if (task) return { busy: false, label: "空闲", detail: `${taskStateLabel(task.state)} · ${task.objective}` }
+    if (lastStatus) return { busy: false, label: "空闲", detail: lastStatus.text }
+    return { busy: false, label: "空闲", detail: "等待任务" }
   }
 
   function openSession(sessionId?: string) {
@@ -514,16 +555,17 @@ export default plugin.defineWindow((ctx: Any) => {
     return ui.col({ w: "full", gap: 6, px: 10, py: 8, border: "border-weak", borderWidth: 1, radius: 8, fill: "surface-1" }, [
       ui.row({ gap: 4, align: "center", w: "full" }, [
         ui.text("发给：", { size: 11, color: "text-weak" }),
-        ...members.map((m: Any) =>
-          ui.button({
+        ...members.map((m: Any) => {
+          const st = memberStatus(m)
+          return ui.button({
             key: `target-${m.id}`,
-            text: `@${m.name}`,
+            text: `@${m.name}${st.busy ? " ●" : ""}`,
             size: "small",
             variant: selectedTargets[m.id] ? "primary" : "outline",
-            help: `工作区：${m.agent?.directory ?? "未记录工作区"}`,
+            help: `${st.label} · ${st.detail} · 工作区：${m.agent?.directory ?? "未记录工作区"}`,
             onPress: () => { selectedTargets = { ...selectedTargets, [m.id]: !selectedTargets[m.id] }; bump() },
-          }),
-        ),
+          })
+        }),
         allTo.length === 0
           ? ui.text(passiveNote ? "仅记录" : "默认 @所有人", { size: 11, color: passiveNote ? "text-weak" : "status-success", truncate: true })
           : ui.text("只唤醒所选成员", { size: 11, color: "status-success", truncate: true }),
@@ -623,15 +665,18 @@ export default plugin.defineWindow((ctx: Any) => {
     )
     return ui.col({ w: "full", grow: 1, minH: 0, gap: 8, scrollY: true }, [
       drop,
-      ...members.map((m: Any) =>
-        ui.row({ key: `member-${m.id}`, w: "full", px: 8, py: 6, gap: 8, align: "center", fill: "surface-1", radius: 6 }, [
+      ...members.map((m: Any) => {
+        const st = memberStatus(m)
+        return ui.row({ key: `member-${m.id}`, w: "full", px: 8, py: 6, gap: 8, align: "center", fill: "surface-1", radius: 6 }, [
           ui.col({ gap: 1, grow: 1, minW: 0 }, [
             ui.row({ gap: 6, align: "center" }, [
               ui.box({ cursor: "pointer", help: "点击打开会话", onPress: view.Handler(() => openSession(m.agent?.sessionId)) }, [
                 ui.text(m.name, { size: 13, weight: "semibold", truncate: true }),
               ]),
               ui.badge({ text: m.role === "manager" ? "Manager" : m.role === "worker" ? "Worker" : "Observer", variant: m.role === "manager" ? "accent" : "neutral" }),
+              ui.badge({ text: st.label, variant: st.busy ? "success" : "subtle" }),
             ]),
+            ui.text(`${st.label} · ${st.detail}`, { size: 11, color: st.busy ? "status-success" : "text-weak", truncate: true, help: `${st.label} · ${st.detail}` }),
             ui.text(`工作区：${workspaceName(m.agent?.directory)}`, { size: 11, color: "text-weak", truncate: true, help: m.agent?.directory ?? "未记录工作区" }),
             ui.text(m.agent?.sessionId ?? "", { size: 10, color: "text-weak", truncate: true }),
           ]),
@@ -639,8 +684,8 @@ export default plugin.defineWindow((ctx: Any) => {
             ? ui.button({ text: "设为 Manager", size: "small", variant: "ghost", onPress: view.Handler(() => makeManager(m.id)) })
             : null,
           ui.button({ text: "移出", size: "small", variant: "ghost", onPress: view.Handler(() => removeMember(m.id)) }),
-        ]),
-      ),
+        ])
+      }),
       ui.divider(),
       ui.text("可加入的会话（拖动或点击）", { size: 12, weight: "semibold", color: "text-weak" }),
       ...candidates.slice(0, 30).map((s: Any) =>
@@ -850,6 +895,25 @@ export default plugin.defineWindow((ctx: Any) => {
           onPress: autoPress ? view.Handler(autoPress) : undefined,
         }),
       ]),
+      (state?.members ?? []).length > 0
+        ? ui.row({ gap: 10, align: "center", w: "full", px: 4, scrollX: true }, (state?.members ?? []).map((m: Any) => {
+            const st = memberStatus(m)
+            return ui.box(
+              {
+                key: `mst-${m.id}`,
+                cursor: "pointer",
+                help: `${m.name} · ${st.label}${st.detail ? ` · ${st.detail}` : ""}`,
+                onPress: view.Handler(() => openSession(m.agent?.sessionId)),
+              },
+              [
+                ui.row({ gap: 4, align: "center" }, [
+                  ui.text("●", { size: 10, color: st.busy ? "status-success" : "text-weaker" }),
+                  ui.text(m.name, { size: 11, weight: st.busy ? "semibold" : "regular", color: st.busy ? "text-strong" : "text-weak", truncate: true }),
+                ]),
+              ],
+            )
+          }))
+        : null,
       ui.row({ gap: 6, align: "center", w: "full" }, [
         ...["chat:群聊", "members:成员", "decisions:待决策", "artifacts:产物"].map((pair) => {
           const [id, label] = pair.split(":")
@@ -909,6 +973,16 @@ export default plugin.defineWindow((ctx: Any) => {
         scrollEpoch,
         runningTestId,
         (overview?.pendingDecisions ?? []).map((d: Any) => d.id).join(","),
+        (state?.members ?? [])
+          .map((m: Any) => {
+            let busy = ""
+            try {
+              busy = Sessions.Get(m.agent?.sessionId)?.busy ? "1" : "0"
+            } catch {}
+            return `${m.id}:${busy}`
+          })
+          .join(","),
+        (state?.tasks ?? []).map((t: Any) => `${t.id}:${t.state}`).join(","),
       ].join("|")
       const pendingAll: Any[] = overview?.pendingDecisions ?? []
       return view.Memo("rooms-panel", version, () =>
@@ -961,6 +1035,10 @@ export default plugin.defineWindow((ctx: Any) => {
     task.spawn(async () => {
       await refresh()
     })
+  })
+
+  void Sessions.Changed.Connect(() => {
+    bump()
   })
 
   void refresh()

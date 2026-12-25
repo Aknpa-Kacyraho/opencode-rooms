@@ -592,43 +592,52 @@ export default Plugin.define({
 
     // Give room members standing awareness of the room, teammates and their role.
     // This is injected into the outgoing model request only (never persisted in history).
-    const briefing = (sessionID: string): string => {
-      const memberships = service.findMembersBySession(sessionID)
-      if (memberships.length === 0) return ""
-      const lines: string[] = ["[opencode-rooms] You are a member of these collaboration rooms (opencode-rooms plugin):"]
+    const briefing = (sessionID: string, memberships: ReturnType<RoomService["findMembersBySession"]>): string => {
+      const lines: string[] = ["[opencode-rooms] Collaboration rooms:"]
       for (const me of memberships) {
         const room = service.getRoom(me.roomId)
-        const peers = service.listMembers(me.roomId)
-        const run = service.getActiveRun(me.roomId)
-        const peerText = peers
-          .map((m) => `${m.name}${m.id === me.id ? " (you)" : ""} [${m.role}, id=${m.id}${m.agent.directory ? `, workspace=${m.agent.directory}` : ""}]`)
-          .join("; ")
-        const pending = service.listDecisions({ roomId: me.roomId, state: "pending" }).length
-        lines.push(
-          `- Room "${room.name}" (id=${room.id}, mode=${room.mode}, run=${run ? `${run.state} wakes ${run.usedWakes}/${run.maxAutoWakes}` : "not started"}, pendingHumanDecisions=${pending})`,
-          `  You are ${me.name} (${me.role}, memberId=${me.id}). Members: ${peerText}`,
-        )
+        lines.push(`- "${room.name}" id=${room.id} mode=${room.mode} you=${me.name} (${me.role}, id=${me.id})`)
       }
       lines.push(
+        "Details on demand: room_members (peers/workspaces), room_tasks, room_read, room_decision_read.",
         "Rules:",
-        "- A human message sent in the room without picking specific members wakes every member (@all). Reply only if you can add substantive progress or an answer; never send pure acknowledgements. To answer the human without waking anyone else, call room_send with no targetMemberIds (it is visible in room history and pushes nobody).",
-        "- Ordinary agent posts and status updates are NOT pushed to you: call room_read to catch up, and room_members/room_tasks to see current state.",
-        "- To talk to one member, call room_send with roomId, text, and targetMemberIds:[that member id]. Agents cannot @all; mention at most one member per call. Only call room_send when a message or hand-off is actually needed.",
-        "- Post passive progress with room_status (it wakes nobody).",
-        "- If this room has a Manager: only the Manager may submit room_decision_request. The Manager coordinates via room_task_assign (one active task per worker), reviews reports with room_task_get, and after a worker reports completed MUST call room_task_review (approve / rework / cancel; a task in review keeps the worker busy until reviewed). When anything needs the human's decision (direction, scope, budget, tradeoff, conflict, permission, cross-project) MUST call room_decision_request with 2+ concrete options and a clear recommendation BEFORE ending its turn — do not just ask in chat. Workers must raise decision needs through the Manager (room_task_report blocked/decision_needed or room_send to the Manager) and must NOT call room_decision_request themselves.",
-        "- If this room has NO Manager (flat mode): members are peers; any member may call room_decision_request directly when a genuine human decision is needed (2+ options + recommendation). The human's resolution wakes the member who submitted it.",
-        "- Worker completion reports normally wake the Manager. In a managed room, execute the assigned task and report via room_task_report (progress/checkpoint never wake the manager; blocked/decision_needed and completed wake the manager).",
-        "- USER TESTING: whenever the user must play, look, listen, or manually verify something before work can continue, you MUST call room_test_request (any member including Workers may call it directly, even in a managed room) with concrete steps and a prepared one-click launch (command/url/file) when possible. Never just write '请测试/请确认' in chat: the user does not watch your session and only sees the 待决策 inbox. Do not mark work as waiting for the user without a test request.",
-        "- Shared artifacts are references only: call room_artifact_list / room_artifact_read when needed; do not assume their content.",
+        "- Reply only with substance; never send acknowledgements. Passive replies/progress: room_send without targetMemberIds, or room_status.",
+        "- To alert a member: room_send with targetMemberIds:[id]. Agents may target one member per call; never @all. Human messages may wake everyone; respond only if useful.",
+        "- Managed room: Manager assigns via room_task_assign, reviews completed reports via room_task_review (approve/rework/cancel), escalates with room_decision_request (2+ options + recommendation) before ending its turn. Workers report via room_task_report and never call room_decision_request. Flat room (no Manager): any member may call room_decision_request.",
+        "- If the user must play/look/listen/test manually, MUST call room_test_request with steps and a prepared one-click launch; never just ask in chat.",
+        "- Artifacts are references only: room_artifact_list / room_artifact_read on demand.",
       )
       return lines.join("\n")
     }
+
+    const pruneRoomTools = (tools: Record<string, unknown> | undefined, memberships: ReturnType<RoomService["findMembersBySession"]>) => {
+      if (!tools) return
+      const hasManagerRole = memberships.some((m) => m.role === "manager")
+      const isWorkerRole = memberships.some((m) => m.role === "worker")
+      const canDecision = memberships.some((m) => m.role === "manager" || !service.getRoom(m.roomId).rootManagerMemberId)
+      for (const key of Object.keys(tools)) {
+        if (!(key === "room" || key.startsWith("room_") || key.startsWith("room."))) continue
+        if (memberships.length === 0) {
+          delete tools[key]
+          continue
+        }
+        const suffix = key === "room" ? "" : key.replace(/^room[._]/, "")
+        if ((suffix === "task_assign" || suffix === "task_review") && !hasManagerRole) delete tools[key]
+        else if (suffix === "task_report" && !isWorkerRole) delete tools[key]
+        else if (suffix === "decision_request" && !canDecision) delete tools[key]
+      }
+    }
+
     try {
       await c.session.hook?.("context", (event: any) => {
         const sessionID = event?.sessionID
         if (!sessionID) return
-        const text = briefing(sessionID)
-        if (!text) return
+        const memberships = service.findMembersBySession(sessionID)
+        // Token saving: non-member sessions see no room tools at all; members only see
+        // tools their role can actually use. This is schema pruning only, not authorization.
+        pruneRoomTools(event.tools, memberships)
+        if (memberships.length === 0) return
+        const text = briefing(sessionID, memberships)
         if (Array.isArray(event.system)) event.system.push({ type: "text", text })
         else if (event.system) event.system.push?.({ type: "text", text })
       })
