@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.2.4
+
+### Layout redesign after user screenshots / GPT UI review
+- Removed the left room sidebar entirely (it caused overlap in narrow panels and truncated room names).
+- Rooms are now switched with horizontally scrollable room chips at the top; `＋ 新建` toggles an inline new-room form (never overlaps the main area).
+- Content is centered with `maxW: 620` inside a full-width outer container, so wide panels no longer stretch chat lines or member cards across 1100px+; narrow panels get full width.
+- Panel width is 380 (no `wide`); chat composer stays pinned at the bottom.
+- Members: compact rows with 24px avatar, inline role/status dot, 2-line status, workspace; no full-width buttons.
+- Candidates: show recent 5 by default with `展开全部（N）` / `收起` toggle; `＋ 加入` stays right-aligned in the row.
+
 ## 0.2.3
 
 ### Reliability / state machine audit fixes

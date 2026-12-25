@@ -112,6 +112,8 @@ export default plugin.defineWindow((ctx: Any) => {
   let testTerminals: Record<string, Any> = {}
   let testExits: Record<string, number | undefined> = {}
   let sending = false
+  let showNewRoom = false
+  let showAllCandidates = false
   let refreshSeq = 0
   let currentDirectory = ""
   const adminToken = String(ctx.options?.adminToken ?? ctx.options?.token ?? "")
@@ -281,6 +283,7 @@ export default plugin.defineWindow((ctx: Any) => {
     if (room?.id) {
       roomNameEditor.SetText("")
       lastError = ""
+      showNewRoom = false
       await selectRoom(room.id, "chat")
     } else bump()
   }
@@ -506,49 +509,55 @@ export default plugin.defineWindow((ctx: Any) => {
     )
   }
 
-  function roomSidebar(view: Any) {
+  function roomBar(view: Any) {
     const rooms = overview?.rooms ?? []
     const pendingByRoom: Record<string, number> = {}
     for (const d of overview?.pendingDecisions ?? []) pendingByRoom[d.roomId] = (pendingByRoom[d.roomId] ?? 0) + 1
-    return ui.col({ w: 112, h: "full", gap: 6, px: 6, py: 6, fill: "surface-1", border: "border-weak", borderWidth: 1, radius: 8 }, [
-      ui.text("房间", { size: 12, weight: "semibold", color: "text-weak" }),
-      ui.col({ gap: 2, w: "full", grow: 1, scrollY: true }, rooms.map((room: Any) => {
-        const active = room.id === selectedRoomId
-        const pending = pendingByRoom[room.id] ?? 0
-        return ui.box(
-          {
-            key: `room-${room.id}`,
-            w: "full",
-            px: 8,
-            py: 6,
-            radius: 6,
-            gap: 4,
-            fill: active ? "surface-2" : undefined,
-            cursor: "pointer",
-            onPress: view.Handler(() => selectRoom(room.id)),
-          },
-          [
-            ui.text(room.name, { size: 13, weight: active ? "semibold" : "regular", truncate: true }),
-            ui.row({ gap: 4, align: "center" }, [
-              ui.badge({ text: room.mode === "managed" ? "管理" : "自由", variant: room.mode === "managed" ? "accent" : "neutral" }),
-              pending > 0 ? ui.badge({ text: `${pending} 待决策`, variant: "warning" }) : null,
-            ]),
-          ],
-        )
-      })),
-      ui.divider(),
-      ui.text("新建房间", { size: 11, color: "text-weak" }),
-      ui.field({ key: "room-name", editor: roomNameEditor, placeholder: "房间名称", size: "small", w: "full" }),
-      ui.row({ gap: 4, align: "center" }, [
-        ui.button({
-          text: newRoomMode === "managed" ? "模式：管理" : "模式：自由",
-          size: "small",
-          variant: "ghost",
-          onPress: () => { newRoomMode = newRoomMode === "managed" ? "flat" : "managed"; bump() },
+    return ui.col({ w: "full", gap: 6 }, [
+      ui.row({ gap: 6, align: "center", w: "full", scrollX: true }, [
+        ...rooms.map((room: Any) => {
+          const active = room.id === selectedRoomId
+          const pending = pendingByRoom[room.id] ?? 0
+          return ui.button({
+            key: `rtab-${room.id}`,
+            text: `${room.name}${pending > 0 ? ` · ${pending}` : ""}`,
+            size: "small",
+            variant: active ? "primary" : "ghost",
+            help: `${room.mode === "managed" ? "管理模式" : "自由模式"} · 点击切换房间`,
+            onPress: view.Handler(() => {
+              if (!active) void selectRoom(room.id)
+            }),
+          })
         }),
-        ui.spacer(),
-        ui.button({ text: "创建", size: "small", variant: "primary", disabled: busy, onPress: view.Handler(createRoom) }),
+        ui.button({
+          key: "new-room-toggle",
+          text: showNewRoom ? "收起" : "＋ 新建",
+          size: "small",
+          variant: "outline",
+          onPress: () => { showNewRoom = !showNewRoom; bump() },
+        }),
       ]),
+      showNewRoom
+        ? ui.col({ w: "full", gap: 6, px: 8, py: 8, radius: 8, fill: "surface-1", border: "border-weak", borderWidth: 1 }, [
+            ui.field({ key: "room-name", editor: roomNameEditor, placeholder: "房间名称", size: "small", w: "full" }),
+            ui.row({ gap: 6, align: "center", w: "full" }, [
+              ui.button({
+                text: newRoomMode === "managed" ? "模式：管理" : "模式：自由",
+                size: "small",
+                variant: "outline",
+                onPress: () => { newRoomMode = newRoomMode === "managed" ? "flat" : "managed"; bump() },
+              }),
+              ui.spacer(),
+              ui.button({
+                text: "取消",
+                size: "small",
+                variant: "ghost",
+                onPress: () => { showNewRoom = false; bump() },
+              }),
+              ui.button({ text: "创建", size: "small", variant: "outline", disabled: busy, onPress: view.Handler(createRoom) }),
+            ]),
+          ])
+        : null,
     ])
   }
 
@@ -747,7 +756,8 @@ export default plugin.defineWindow((ctx: Any) => {
     } catch {
       sessions = []
     }
-    const candidates = sessions.filter((s: Any) => s && !busyIds.has(s.id)).slice(0, 30)
+    const allCandidates = sessions.filter((s: Any) => s && !busyIds.has(s.id))
+    const candidates = showAllCandidates ? allCandidates : allCandidates.slice(0, 5)
 
     const joinDrop = ui.dropZone(
       {
@@ -829,7 +839,7 @@ export default plugin.defineWindow((ctx: Any) => {
         ])
       }),
       ui.divider(),
-      ui.text(`可加入会话 · ${candidates.length}`, { size: 11, weight: "semibold", color: "text-weak" }),
+      ui.text(`可加入会话 · ${allCandidates.length}`, { size: 11, weight: "semibold", color: "text-weak" }),
       ...candidates.map((s: Any) =>
         ui.col({ key: `cand-${s.id}`, w: "full", gap: 2, px: 8, py: 6, radius: 6, fill: "surface-2" }, [
           ui.row({ gap: 8, align: "center", w: "full" }, [
@@ -853,6 +863,16 @@ export default plugin.defineWindow((ctx: Any) => {
         ]),
       ),
       candidates.length === 0 ? ui.text("没有其他可加入的会话", { size: 11, color: "text-weak" }) : null,
+      allCandidates.length > 5
+        ? ui.row({ w: "full", justify: "center" }, [
+            ui.button({
+              text: showAllCandidates ? "收起" : `展开全部（${allCandidates.length}）`,
+              size: "small",
+              variant: "ghost",
+              onPress: () => { showAllCandidates = !showAllCandidates; bump() },
+            }),
+          ])
+        : null,
       joinDrop,
     ])
   }
@@ -1079,7 +1099,7 @@ export default plugin.defineWindow((ctx: Any) => {
     id: "rooms",
     title: "Rooms",
     description: "多会话群聊、分层管理与待决策收件箱",
-    width: 340,
+    width: 380,
     render: (view: Any, props: Any) => {
       currentDirectory = props.directory ?? ""
       const version = [
@@ -1089,6 +1109,8 @@ export default plugin.defineWindow((ctx: Any) => {
         selectedRoomId,
         tab,
         newRoomMode,
+        showNewRoom,
+        showAllCandidates,
         passiveNote,
         sending,
         lastError,
@@ -1130,26 +1152,29 @@ export default plugin.defineWindow((ctx: Any) => {
       ].join("|")
       const pendingAll: Any[] = overview?.pendingDecisions ?? []
       return view.Memo("rooms-panel", version, () =>
-        ui.col({ w: "full", h: "full", minH: 0, gap: 8, pad: 10, fill: "bg-base" }, [
-          ui.row({ w: "full", gap: 8, align: "center" }, [
-            ui.text("Rooms", { size: 16, weight: "semibold", grow: 1 }),
-            pendingAll.length > 0
-              ? ui.button({
-                  text: `待决策 ${pendingAll.length}`,
-                  size: "small",
-                  variant: "outline",
-                  help: "跳到有待决策事项的房间",
-                  onPress: view.Handler(() => {
-                    const d = pendingAll[0]
-                    if (!d) return
-                    void selectRoom(d.roomId, "decisions")
-                  }),
-                })
-              : null,
-            ui.button({ text: "刷新", size: "small", variant: "ghost", onPress: view.Handler(() => refresh()) }),
+        ui.col({ w: "full", h: "full", minH: 0, align: "center", pad: 10, fill: "bg-base" }, [
+          ui.col({ w: "full", maxW: 620, grow: 1, minH: 0, gap: 8 }, [
+            ui.row({ w: "full", gap: 8, align: "center" }, [
+              ui.text("Rooms", { size: 16, weight: "semibold", grow: 1 }),
+              pendingAll.length > 0
+                ? ui.button({
+                    text: `待决策 ${pendingAll.length}`,
+                    size: "small",
+                    variant: "outline",
+                    help: "跳到有待决策事项的房间",
+                    onPress: view.Handler(() => {
+                      const d = pendingAll[0]
+                      if (!d) return
+                      void selectRoom(d.roomId, "decisions")
+                    }),
+                  })
+                : null,
+              ui.button({ text: "刷新", size: "small", variant: "ghost", onPress: view.Handler(() => refresh()) }),
+            ]),
+            errorBanner(),
+            roomBar(view),
+            mainArea(view),
           ]),
-          errorBanner(),
-          ui.row({ w: "full", grow: 1, minH: 0, gap: 10 }, [roomSidebar(view), mainArea(view)]),
         ]),
       )
     },
