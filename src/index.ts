@@ -848,8 +848,12 @@ export default Plugin.define({
         const time = info?.time ?? info?.data?.time
         if (!time) return null
         if (time.busy == null) return false
+        const busy = Number(time.busy)
+        if (!Number.isFinite(busy)) return null
         if (time.idle == null) return true
-        return Number(time.busy) > Number(time.idle)
+        const idle = Number(time.idle)
+        if (!Number.isFinite(idle)) return null
+        return busy > idle
       } catch {
         return null
       }

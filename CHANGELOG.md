@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.3.6
+
+### Raise per-session pending delivery default for multi-worker reports
+- Default `maxPendingPerSession` raised from 3 to 12 so a Manager in a 7+ Worker room can receive all completion/blocked reports without `pending_limit` skips; existing active runs still on the old default 3 are upgraded to 12 on load.
+- Legacy `budget_exhausted` runs with a pending room-blocking decision are revived as `waiting_decision` instead of `running`.
+- Fallback idle scan now ignores non-finite session timestamps instead of risking a false idle check.
+- Tests: 37 core tests (default policy & migration assertions updated).
+
 ## 0.3.5
 
 ### Remove auto-wake budget pause (button is now a pure on/off switch)

@@ -293,7 +293,7 @@ export const DEFAULT_POLICY: RoomPolicy = {
   maxChainDepth: 3,
   maxChainWakes: 6,
   maxConcurrentWakes: 12,
-  maxPendingPerSession: 3,
+  maxPendingPerSession: 12,
   maxReviewRounds: 2,
   maxActiveTasksPerWorker: 1,
 }
