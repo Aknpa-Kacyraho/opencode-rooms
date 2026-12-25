@@ -6,13 +6,15 @@
 
 ## 功能
 
-- **房间**：自由模式（平等群聊）或管理模式（实验性：1 个 Manager + N 个 Worker）；可随时把成员设为 Manager 转换模式。
+- **房间**：自由模式（平等群聊）或管理模式（实验性：当前仅单层 1 个 Manager + N 个 Worker，多 Manager / 多级管理尚未实现）；可随时把成员设为 Manager 转换模式。
 - **消息**：你发的消息默认 **@所有人**（所有成员都会被唤醒并回应）；也可以只 @ 某人，或切到「仅记录」不唤醒任何人。Agent 之间只能定向 @ 单个成员，不能 @所有人，防止刷屏。
 - **真实 @ 通知**：被通知的成员在消息上有独立的 `通知 @xxx` 行（可点击跳转会话）；正文里的 `@名字` 不会冒充通知。
 - **分层管理**：
   - Worker 完成汇报默认唤醒 Manager；Manager 用 `room_task_review` 审核（通过 / 打回重做 / 取消）
   - 需要人类决定时 Manager 用 `room_decision_request` 提交带选项和推荐的决策卡；没有 Manager 的自由房间任何成员都可直接提交
   - 等待你决定时零模型调用、不挂起进程；你的选择会唤醒提交者
+  - **退出管理**：成员页「退出管理」或 Manager 行的「取消管理权」会取消所有 Manager 的管理权限、清空汇报关系并退回自由模式（历史、任务保留）
+  - **Manager 停滞兜底**：Worker 上报 blocked / completed 后超过 3 分钟 Manager 仍无动作，自动生成一条「任务停滞」待决策提醒你（可「唤醒 Manager 继续处理」或「我知道了，稍后处理」），避免全员静默休息
 - **玩家测试闭环**：任何成员在需要你试玩 / 看 / 听 / 手动确认时必须用 `room_test_request` 提交「待玩家测试」卡片，写明目标、准备、步骤、预期和准备好的启动方式（命令 / URL / 文件）。GUI 里点「开始测试」可直接在内嵌终端运行命令，点「通过 / 有问题」才唤醒 AI 继续。
 - **预算与防循环**：每轮运行默认 8 次自动唤醒（预留 1 次给 Manager），单任务链最多 3 层 / 6 次唤醒，单 Worker 单活动任务，返工最多 2 轮；额度和暂停由房间头部的一个「自动唤醒」按钮控制。
 - **省 token**：非房间成员的普通会话看不到任何 `room_*` 工具；成员只看到自己角色能用的工具（Worker 看不到指派/审核/决策工具）；系统简报只保留最小规则，不再每次注入成员名单、工作区路径、预算计数等动态信息（改为按需 `room_members` / `room_tasks` 查询）。
@@ -50,6 +52,7 @@ npm install
 
 - `server-rpc`（调用插件自己的 RPC）
 - `terminal`（仅用于「开始测试」时在面板内嵌终端运行 AI 准备好的测试命令；拒绝后会自动降级为复制命令）
+- `process`（仅用于「打开文件」时启动工作区外的测试程序/可执行文件；拒绝后降级为在文件管理器中定位或复制路径）
 
 然后打开任意会话，在侧栏标签里打开 **Rooms**，或使用 `/rooms` 命令。
 
@@ -94,7 +97,7 @@ npm install
 
 ### RPC（`rooms`）
 
-`overview`, `getRoomState`, `createRoom`, `deleteRoom`, `archiveRoom`, `unarchiveRoom`, `addMember`, `removeMember`, `setManager`, `startRun`, `pauseRun`, `resumeRun`, `addBudget`, `cancelRun`, `sendHumanMessage`, `listDecisions`, `resolveDecision`。
+`overview`, `getRoomState`, `createRoom`, `deleteRoom`, `archiveRoom`, `unarchiveRoom`, `addMember`, `removeMember`, `setManager`, `setRoomMode`, `startRun`, `pauseRun`, `resumeRun`, `addBudget`, `cancelRun`, `sendHumanMessage`, `listDecisions`, `resolveDecision`。
 
 ## 房间很多时
 
@@ -113,7 +116,7 @@ npm install
 ## 开发与验证
 
 ```bash
-npm test            # node:test 核心测试（16 项）
+npm test            # node:test 核心测试（19 项）
 npm run typecheck   # 服务端类型检查
 npm run typecheck:gui
 ```
@@ -133,7 +136,7 @@ npm run typecheck:gui
 - 等待测试 / 决策期间不占模型调用；但模型是否遵守「必须提交测试请求」仍依赖其遵循系统简报，出现遗漏时直接提醒它使用 `room_test_request`。
 - 投递回执依赖原生 `session.inbox.delivered` 事件；极少数情况下可能停留在 `admitted`。
 - GUI 的自动刷新为 2.5 秒轮询；右侧滚动条沿用 Desktop 原生滚动条，无法自定义样式。
-- 仅支持同 OpenCode Server 内的 `opencode` 会话；跨机器、外部 Agent（Codex / Gemini）、文件复制到工作区（materialize）、多级管理尚未实现。
+- 仅支持同 OpenCode Server 内的 `opencode` 会话；跨机器、外部 Agent（Codex / Gemini）、文件复制到工作区（materialize）、多级管理 / 多 Manager 尚未实现（当前只有单个 Manager + 平铺 Worker）。
 - 还没有用真实多会话做过完整管理流程的长跑压力测试。
 
 ## License

@@ -55,6 +55,15 @@ export const RoomsRpc = Rpc.define({
       input: { type: "object", properties: { roomId: str, memberId: str, token: str }, required: ["roomId", "memberId"], additionalProperties: false },
       output: anyObject,
     },
+    setRoomMode: {
+      input: {
+        type: "object",
+        properties: { roomId: str, mode: { type: "string", enum: ["flat", "managed"] }, token: str },
+        required: ["roomId", "mode"],
+        additionalProperties: false,
+      },
+      output: anyObject,
+    },
     startRun: {
       input: {
         type: "object",

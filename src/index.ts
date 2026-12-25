@@ -543,6 +543,10 @@ export default Plugin.define({
           assertAdmin(input)
           return service.setManager(input.roomId, input.memberId, "human")
         },
+        setRoomMode: async (input: any) => {
+          assertAdmin(input)
+          return service.setRoomMode(input.roomId, input.mode, "human")
+        },
         startRun: async (input: any) => {
           assertAdmin(input)
           return service.startRun(
@@ -688,9 +692,22 @@ export default Plugin.define({
       }
     })()
 
+    // Watchdog: if a Worker reported blocked/completed but its Manager never acts,
+    // surface a human decision instead of letting the room silently go idle.
+    const stallTimeoutMs = Number(c.options?.stallTimeoutMs ?? 180000)
+    const watchdog = setInterval(() => {
+      try {
+        const created = service.escalateStalledTasks(Number.isFinite(stallTimeoutMs) ? stallTimeoutMs : 180000)
+        if (created > 0) console.log(`[opencode-rooms] escalated ${created} stalled task(s) to human decisions`)
+      } catch (error) {
+        console.error("[opencode-rooms] stalled-task watchdog failed:", error)
+      }
+    }, 30000)
+
     console.log(`[opencode-rooms] loaded (${service.listRooms().length} rooms)`)
 
     return () => {
+      clearInterval(watchdog)
       controller.abort()
       service.dispose()
       try {

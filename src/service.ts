@@ -496,6 +496,42 @@ export class RoomService {
     return { member: this.getMemberRow(memberId), cancelledDeliveries: cancelled }
   }
 
+  /**
+   * Switch room mode. "flat" revokes every manager role (all management permissions),
+   * detaches reports_to, and cancels queued deliveries to former managers.
+   * "managed" requires an existing manager (use setManager to appoint one first).
+   */
+  async setRoomMode(roomId: ID, mode: "flat" | "managed", actor = "human"): Promise<{ room: Room; revokedManagers: number }> {
+    const room = this.requireWritableRoom(roomId)
+    if (mode !== "flat" && mode !== "managed") throw new RoomError("invalid_mode", "Room mode must be flat or managed")
+    if (mode === "managed" && !room.rootManagerMemberId) {
+      throw new RoomError("manager_required", "Appoint a Manager first; a managed room needs one")
+    }
+    if (room.mode === mode) return { room, revokedManagers: 0 }
+    const now = this.now()
+    let revoked = 0
+    this.store.transaction(() => {
+      if (mode === "flat") {
+        const managers = this.store.all("SELECT id FROM members WHERE room_id = ? AND left_at IS NULL AND role = 'manager'", roomId)
+        revoked = managers.length
+        for (const row of managers as Array<{ id: string }>) {
+          this.store.run("UPDATE members SET role = 'worker', reports_to = NULL, role_epoch = role_epoch + 1 WHERE id = ?", row.id)
+          this.store.run(
+            "UPDATE deliveries SET state = 'cancelled', updated_at = ? WHERE member_id = ? AND state IN ('queued','admitted','unknown')",
+            now,
+            row.id,
+          )
+        }
+        this.store.run("UPDATE members SET reports_to = NULL WHERE room_id = ? AND left_at IS NULL", roomId)
+        this.store.run("UPDATE rooms SET mode = 'flat', root_manager_member_id = NULL, hierarchy_version = hierarchy_version + 1 WHERE id = ?", roomId)
+      } else {
+        this.store.run("UPDATE rooms SET mode = 'managed', hierarchy_version = hierarchy_version + 1 WHERE id = ?", roomId)
+      }
+      this.audit(roomId, actor, "management.setMode", { from: room.mode, to: mode, revokedManagers: revoked })
+    })
+    return { room: this.getRoomRow(roomId), revokedManagers: revoked }
+  }
+
   async setManager(roomId: ID, memberId: ID, actor = "human"): Promise<{ room: Room; manager: RoomMember }> {
     this.requireWritableRoom(roomId)
     const target = this.requireActiveMember(roomId, memberId)
@@ -1242,6 +1278,83 @@ export class RoomService {
 
   // ---------- decisions ----------
 
+  /**
+   * Safety net for stalled management: a Worker reported blocked/completed (review) but the
+   * Manager did not act within `timeoutMs` (e.g. ignored its wake or is stuck). Create ONE
+   * pending human decision (incident) so the room does not silently sleep. Returns count created.
+   */
+  escalateStalledTasks(timeoutMs = 180000, now = this.now()): number {
+    const cutoff = now - timeoutMs
+    let created = 0
+    this.store.transaction(() => {
+      const rows = this.store.all(
+        `SELECT t.id AS task_id, t.room_id, t.objective, t.state, t.assigned_by_member_id, t.updated_at AS task_updated_at,
+                r.name AS room_name, r.root_manager_member_id, m.name AS worker_name
+         FROM tasks t
+         JOIN rooms r ON r.id = t.room_id
+         JOIN runs rn ON rn.id = t.run_id AND rn.room_id = t.room_id
+         LEFT JOIN members m ON m.id = t.assigned_to_member_id
+         WHERE t.state IN ('blocked', 'review')
+           AND t.updated_at <= ?
+           AND r.archived_at IS NULL
+           AND r.root_manager_member_id IS NOT NULL
+           AND rn.state = 'running'`,
+        cutoff,
+      ) as Array<Record<string, any>>
+      for (const row of rows) {
+        // Skip if the task already has a pending decision, or if the human acknowledged
+        // ("ack") a stalled incident after the task was last updated. A later task update
+        // (manager/worker action) re-arms escalation.
+        const covered = this.store.get(
+          `SELECT d.id FROM decisions d
+           LEFT JOIN resolutions res ON res.request_id = d.id
+           WHERE d.room_id = ? AND d.task_ids LIKE ?
+             AND (d.state = 'pending'
+                  OR (d.state = 'approved' AND res.selected_option_id = 'ack' AND d.created_at >= ?))
+           LIMIT 1`,
+          row.room_id,
+          `%\"${row.task_id}\"%`,
+          row.task_updated_at,
+        )
+        if (covered) continue
+        const room = this.getRoomRow(row.room_id)
+        const manager = room.rootManagerMemberId ? this.getMemberRow(room.rootManagerMemberId) : null
+        const submitter =
+          manager && manager.leftAt === null
+            ? manager
+            : this.store.get("SELECT id FROM members WHERE id = ? AND left_at IS NULL", row.assigned_by_member_id)
+              ? this.getMemberRow(row.assigned_by_member_id)
+              : null
+        if (!submitter) continue
+        const id = this.id("dec")
+        const stateLabel = row.state === "review" ? "完成待审核" : "阻塞"
+        this.store.run(
+          `INSERT INTO decisions (id, room_id, run_id, source_member_id, submitted_by_manager_id, task_ids, category, title, summary, reason_for_escalation, impact_if_deferred, options, recommended_option_id, blocking_scope, state, revision, created_at, resolved_at, test_payload)
+           VALUES (?, ?, ?, ?, ?, ?, 'incident', ?, ?, ?, ?, ?, 'wake', 'task', 'pending', 1, ?, NULL, NULL)`,
+          id,
+          row.room_id,
+          this.getActiveRun(row.room_id)?.id ?? "stalled",
+          row.assigned_by_member_id,
+          submitter.id,
+          JSON.stringify([row.task_id]),
+          `任务停滞：${row.worker_name ?? "Worker"} 的汇报未被 Manager 处理`,
+          `任务 ${row.task_id}「${row.objective}」当前为「${stateLabel}」，超过 ${Math.round(timeoutMs / 60000)} 分钟没有 Manager 动作。`,
+          "自动升级：Manager 没有处理 Worker 的 blocked/completed 汇报，房间可能全员空闲",
+          "任务停住，不会继续推进",
+          JSON.stringify([
+            { id: "wake", label: "唤醒 Manager 继续处理", description: "重新唤醒当前 Manager 接手这个任务", recommended: true },
+            { id: "ack", label: "我知道了，稍后处理", description: "仅标记已处理，不再唤醒 Manager（任务保持原状态）" },
+          ]),
+          now,
+        )
+        // Put the task in waiting_decision only for review/blocked? Keep its state stable so Manager can still review.
+        this.audit(row.room_id, "system", "task.stalled", { taskId: row.task_id, decisionId: id })
+        created++
+      }
+    })
+    return created
+  }
+
   async requestDecision(input: {
     roomId: ID
     managerMemberId: ID
@@ -1441,13 +1554,33 @@ export class RoomService {
       if (Number(pendingElsewhere?.c ?? 0) === 0) {
         this.store.run("UPDATE runs SET state = 'running', updated_at = ? WHERE id = ? AND state = 'waiting_decision'", now, decision.runId)
       }
+      // Acting on a stalled-task incident (wake / new instruction / reject) restarts the
+      // watchdog cooldown so it does not immediately re-escalate before the Manager acts.
+      if (decision.category === "incident" && selected !== "ack") {
+        for (const tid of decision.taskIds) {
+          this.store.run("UPDATE tasks SET updated_at = ? WHERE id = ? AND room_id = ?", now, tid, decision.roomId)
+        }
+      }
     })
     const chosen = decision.options.find((o) => o.id === selected)
+    if (decision.category === "incident" && selected === "ack") {
+      return {
+        decision: this.getDecisionRow(decision.id),
+        resolution: this.mapResolution(this.store.get("SELECT * FROM resolutions WHERE id = ?", resolutionId)),
+        duplicate: false,
+        deliveries: { queued: 0, skipped: [] },
+      }
+    }
+    const incidentNote =
+      decision.category === "incident"
+        ? `\nStalled task alert: task(s) ${decision.taskIds.join(", ")} had no Manager action. Take over now: reply to the worker, review the task with room_task_review, or raise room_decision_request if the human must choose. Do not just acknowledge.`
+        : ""
     const resolutionText =
       `[Decision ${decision.id} resolved by human]\nKind: ${input.kind}\n` +
       (selected ? `Selected: ${selected}${chosen ? ` (${chosen.label})` : ""}\n` : "") +
       (input.instruction ? `Instruction: ${input.instruction}\n` : "") +
-      `State: ${nextState}. Continue coordinating within the existing scope and budget.`
+      `State: ${nextState}. Continue coordinating within the existing scope and budget.` +
+      incidentNote
     // Human decision wakes the current Manager (if the submitter was replaced) as a human-initiated chain.
     let manager = this.getMemberRow(decision.submittedByManagerId)
     const roomNow = this.getRoomRow(decision.roomId)

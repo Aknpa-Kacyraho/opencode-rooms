@@ -699,6 +699,73 @@ test("deleteRoom removes the room and all its collaboration data without touchin
   }
 })
 
+test("setRoomMode('flat') revokes all manager permissions; stalled blocked/review tasks auto-escalate once", async () => {
+  const t = await setup()
+  try {
+    const { room, manager, workerA } = await managedRoom(t.service)
+    const task = await t.service.assignTask({ roomId: room.id, managerMemberId: manager.id, workerMemberId: workerA.id, objective: "stall me" })
+    await t.service.reportTask({ taskId: task.task.id, workerMemberId: workerA.id, type: "blocked", text: "blocked on manager" })
+    // Force the task to look stale.
+    const old = 1000
+    t.store.run("UPDATE tasks SET updated_at = ? WHERE id = ?", old, task.task.id)
+    const created1 = t.service.escalateStalledTasks(60000, 100000)
+    assert.equal(created1, 1)
+    const incidents = t.service.listDecisions({ roomId: room.id, state: "pending" })
+    assert.equal(incidents.length, 1)
+    assert.equal(incidents[0].category, "incident")
+    assert.equal(incidents[0].blockingScope, "task")
+    // Dedupe: a second watchdog pass does not create another pending decision for the same task.
+    assert.equal(t.service.escalateStalledTasks(60000, 200000), 0)
+    const before = t.adapter.delivered.length
+    const wake = await t.service.resolveDecision({ decisionId: incidents[0].id, kind: "select_option", selectedOptionId: "wake", idempotencyKey: "inc-wake" })
+    assert.equal(wake.deliveries.queued, 1)
+    assert.equal(t.adapter.delivered.at(-1)!.member.id, manager.id)
+    assert.ok(t.adapter.delivered.length > before)
+    // Resolving with wake resets the stalled timer so the watchdog waits for the Manager again.
+    assert.ok(t.service.getTask(task.task.id).updatedAt > old)
+
+    // Back to flat: manager loses role, reports_to cleared, cannot assign; old pending incident ack doesn't wake.
+    const flat = await t.service.setRoomMode(room.id, "flat")
+    assert.equal(flat.room.mode, "flat")
+    assert.equal(flat.room.rootManagerMemberId, null)
+    assert.equal(flat.revokedManagers, 1)
+    assert.equal(t.service.listMembers(room.id).find((m) => m.id === manager.id)?.role, "worker")
+    assert.equal(t.service.listMembers(room.id).every((m) => m.reportsTo === null), true)
+    await assert.rejects(
+      () => t.service.assignTask({ roomId: room.id, managerMemberId: manager.id, workerMemberId: workerA.id, objective: "no" }),
+      /forbidden/,
+    )
+  } finally {
+    t.cleanup()
+  }
+})
+
+test("stalled-task incident ack silences escalation until the task changes again", async () => {
+  const t = await setup()
+  try {
+    const { room, manager, workerA } = await managedRoom(t.service)
+    const task = await t.service.assignTask({ roomId: room.id, managerMemberId: manager.id, workerMemberId: workerA.id, objective: "ack stall" })
+    await t.service.reportTask({ taskId: task.task.id, workerMemberId: workerA.id, type: "blocked", text: "blocked" })
+    t.store.run("UPDATE tasks SET updated_at = ? WHERE id = ?", 1000, task.task.id)
+    assert.equal(t.service.escalateStalledTasks(60000, 100000), 1)
+    const [incident] = t.service.listDecisions({ roomId: room.id, state: "pending" })
+    assert.equal(incident.category, "incident")
+    const ack = await t.service.resolveDecision({
+      decisionId: incident.id,
+      kind: "select_option",
+      selectedOptionId: "ack",
+      idempotencyKey: "inc-ack",
+    })
+    assert.equal(ack.deliveries.queued, 0)
+    assert.equal(t.service.escalateStalledTasks(60000, 999999), 0)
+    // A later task update (someone acted) re-arms the watchdog.
+    t.store.run("UPDATE tasks SET updated_at = ? WHERE id = ?", incident.createdAt + 50, task.task.id)
+    assert.equal(t.service.escalateStalledTasks(60000, 999999), 1)
+  } finally {
+    t.cleanup()
+  }
+})
+
 test("policy gate: directions, budgets, cross-project, and dangerous actions require human or are denied", () => {
   assert.equal(evaluateAction({ actorRole: "manager", action: "task.assign" }), "allow")
   assert.equal(evaluateAction({ actorRole: "manager", action: "budget.increase" }), "deny")

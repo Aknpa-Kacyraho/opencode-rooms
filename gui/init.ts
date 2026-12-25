@@ -118,6 +118,8 @@ export default plugin.defineWindow((ctx: Any) => {
   let showArchived = false
   let confirmArchiveId = ""
   let confirmDeleteId = ""
+  let confirmExitManaged = false
+  let confirmDemoteId = ""
   let showAllCandidates = false
   let expandedMessages: Record<string, boolean> = {}
   let refreshSeq = 0
@@ -377,6 +379,22 @@ export default plugin.defineWindow((ctx: Any) => {
     busy = false
     if (res) lastError = ""
     await refresh()
+  }
+
+  async function exitManagedMode() {
+    if (!selectedRoomId || busy) return
+    busy = true
+    bump()
+    try {
+      const res = await rpc("setRoomMode", { roomId: selectedRoomId, mode: "flat" })
+      confirmExitManaged = false
+      confirmDemoteId = ""
+      if (res) lastError = ""
+      await refresh()
+    } finally {
+      busy = false
+      bump()
+    }
   }
 
   async function makeManager(memberId: string) {
@@ -1054,7 +1072,40 @@ export default plugin.defineWindow((ctx: Any) => {
       ],
     )
 
+    const room = state?.room
     return ui.col({ w: "full", grow: 1, minH: 0, gap: 10, scrollY: true, pr: 2 }, [
+      room?.mode === "managed"
+        ? ui.col({ w: "full", gap: 4, px: 8, py: 6, radius: 6, fill: "surface-1", border: "border-weak", borderWidth: 1 }, [
+            ui.row({ gap: 6, align: "center", w: "full" }, [
+              ui.text("管理模式", { size: 11, weight: "semibold", color: "text-weak", grow: 1 }),
+              confirmExitManaged
+                ? null
+                : ui.button({
+                    key: "exit-managed",
+                    text: "退出管理",
+                    size: "small",
+                    variant: "outline",
+                    help: "取消所有 Manager 的管理权限并退回自由模式",
+                    onPress: () => { confirmExitManaged = true; confirmDemoteId = ""; bump() },
+                  }),
+            ]),
+            confirmExitManaged
+              ? ui.col({ w: "full", gap: 4 }, [
+                  ui.text("退出后所有 Manager 降为 Worker，成员不再有管理权限，房间变为自由模式；历史与任务保留。", { size: 10, color: "text-weak", wrap: true }),
+                  ui.row({ gap: 6, align: "center", w: "full" }, [
+                    ui.button({ text: "取消", size: "small", variant: "ghost", onPress: () => { confirmExitManaged = false; bump() } }),
+                    ui.button({
+                      text: "确认退出管理",
+                      size: "small",
+                      variant: "outline",
+                      disabled: busy,
+                      onPress: view.Handler(() => exitManagedMode()),
+                    }),
+                  ]),
+                ])
+              : null,
+          ])
+        : null,
       ui.text(`房间成员 · ${members.length} 人`, { size: 11, weight: "semibold", color: "text-weak" }),
       ...members.map((m: Any) => {
         const st = memberStatus(m)
@@ -1099,7 +1150,22 @@ export default plugin.defineWindow((ctx: Any) => {
                       variant: "outline",
                       onPress: view.Handler(() => makeManager(m.id)),
                     })
-                  : null,
+                  : ui.button({
+                      key: `demote-${m.id}`,
+                      text: confirmDemoteId === m.id ? "确认取消管理权" : "取消管理权",
+                      size: "small",
+                      variant: "outline",
+                      help: "当前只有一个 Manager；取消后所有成员失去管理权限，房间退回自由模式",
+                      onPress: () => {
+                        if (confirmDemoteId === m.id) {
+                          void exitManagedMode()
+                        } else {
+                          confirmDemoteId = m.id
+                          confirmExitManaged = false
+                          bump()
+                        }
+                      },
+                    }),
                 ui.button({
                   key: `remove-${m.id}`,
                   text: "移出",
@@ -1428,6 +1494,8 @@ export default plugin.defineWindow((ctx: Any) => {
         showArchived,
         confirmArchiveId,
         confirmDeleteId,
+        confirmExitManaged,
+        confirmDemoteId,
         showAllCandidates,
         Object.keys(expandedMessages).filter((k) => expandedMessages[k]).join(","),
         passiveNote,

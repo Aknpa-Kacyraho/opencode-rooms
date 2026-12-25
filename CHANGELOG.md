@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.2.13
+
+### Management lifecycle & stalled-Manager safety net
+- New `setRoomMode` RPC: switching a managed room to `flat` ("退出管理" / "取消管理权") demotes every Manager to Worker, clears `reports_to`, cancels queued deliveries to former managers, and returns the room to flat mode; history/tasks are preserved. GUI adds an exit-managed confirmation panel on the 成员 page plus a per-manager 取消管理权 button.
+- Stalled-task watchdog: `RoomService.escalateStalledTasks` runs every 30s and checks active `running` runs whose tasks sit in `blocked` / `review` longer than `stallTimeoutMs` (default 180000 ms) with no Manager action. It creates one pending `incident` decision per task with options `唤醒 Manager 继续处理` / `我知道了，稍后处理`, so a room cannot silently sleep.
+- Resolving an incident with `wake` wakes the current Manager with an explicit take-over instruction and resets the stall timer; `ack` silences repeats for that task until the task is updated again.
+- README clarifies that hierarchical / multi-Manager management is not implemented yet (current model: a single Manager + Workers).
+
 ## 0.2.12
 
 ### UI cleanup
