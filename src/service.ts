@@ -6,8 +6,11 @@ import { evaluateAction, type ActionContext, type PolicyResult } from "./policy.
 import type { RoomStore } from "./store.ts"
 import {
   DEFAULT_POLICY,
+  type AcceptanceCriterion,
   type AgentRef,
   type Artifact,
+  type CriterionResult,
+  type CriterionResultValue,
   type DecisionCategory,
   type DecisionOption,
   type DecisionRequest,
@@ -25,6 +28,10 @@ import {
   type RoomMessage,
   type RoomPolicy,
   type RunState,
+  type Stage,
+  type StageCheck,
+  type StageState,
+  type StageVerdict,
   type TaskState,
   type WorkOrder,
   type WorkReport,
@@ -37,6 +44,15 @@ export class RoomError extends Error {
     super(`${code}: ${message}`)
     this.code = code
     this.name = "RoomError"
+  }
+}
+
+class RelayRollback extends Error {
+  readonly reason: string
+  constructor(reason: string) {
+    super(reason)
+    this.reason = reason
+    this.name = "RelayRollback"
   }
 }
 
@@ -59,6 +75,38 @@ const TERMINAL_RUN_STATES: RunState[] = ["completed", "cancelled"]
 const ACTIVE_TASK_STATES: TaskState[] = ["assigned", "running", "blocked", "waiting_decision", "review"]
 const BUDGET_EXHAUSTED_TITLE = "自动唤醒预算耗尽"
 const BUDGET_EXHAUSTED_EXTRA_WAKES = 50
+const STAGE_NO_PROGRESS_TITLE = "Manager 连续无进展"
+const STAGE_ITERATION_LIMIT_TITLE = "阶段迭代达到上限"
+const STAGE_ACCEPTANCE_TITLE_PREFIX = "阶段验收："
+const STAGE_MAX_NO_PROGRESS_RELAYS = 2
+const ACTIVE_STAGE_STATES: StageState[] = ["planning", "executing", "reviewing", "verifying", "awaiting_acceptance"]
+const ACTIONABLE_OBLIGATIONS = new Set<ManagerNextAction>([
+  "PLAN_STAGE",
+  "PLAN_NEXT_ITERATION",
+  "REVIEW_TASKS",
+  "HANDLE_BLOCKERS",
+  "TRIAGE_TASKS",
+  "VERIFY_STAGE",
+])
+
+export type ManagerNextAction =
+  | "PLAN_STAGE"
+  | "PLAN_NEXT_ITERATION"
+  | "REVIEW_TASKS"
+  | "HANDLE_BLOCKERS"
+  | "TRIAGE_TASKS"
+  | "VERIFY_STAGE"
+  | "WAIT_WORKERS"
+  | "WAIT_HUMAN"
+  | "NONE"
+
+interface StageObligation {
+  stage: Stage | null
+  action: ManagerNextAction
+  manager: RoomMember | null
+  run: WorkRun | null
+  detail?: string
+}
 
 export class RoomService {
   private readonly now: () => number
@@ -155,6 +203,7 @@ export class RoomService {
     return {
       id: r.id,
       roomId: r.room_id,
+      stageId: r.stage_id ?? null,
       objective: r.objective,
       state: r.state,
       maxAutoWakes: r.max_auto_wakes,
@@ -174,6 +223,8 @@ export class RoomService {
       id: r.id,
       roomId: r.room_id,
       runId: r.run_id,
+      stageId: r.stage_id ?? null,
+      iteration: r.iteration ?? null,
       assignedByMemberId: r.assigned_by_member_id,
       assignedToMemberId: r.assigned_to_member_id,
       objective: r.objective,
@@ -208,6 +259,8 @@ export class RoomService {
       id: r.id,
       roomId: r.room_id,
       runId: r.run_id,
+      stageId: r.stage_id ?? null,
+      stageRevision: r.stage_revision ?? null,
       sourceMemberId: r.source_member_id,
       submittedByManagerId: r.submitted_by_manager_id,
       taskIds: JSON.parse(r.task_ids ?? "[]"),
@@ -237,6 +290,43 @@ export class RoomService {
       instruction: r.instruction ?? null,
       resolvedBy: r.resolved_by,
       idempotencyKey: r.idempotency_key,
+      createdAt: r.created_at,
+    }
+  }
+
+  private mapStage(r: any): Stage {
+    return {
+      id: r.id,
+      roomId: r.room_id,
+      goal: r.goal,
+      state: r.state,
+      criteria: JSON.parse(r.criteria ?? "[]"),
+      iteration: r.iteration,
+      maxIterations: r.max_iterations,
+      revision: r.revision,
+      autoPaused: !!r.auto_paused,
+      noProgressCount: r.no_progress_count ?? 0,
+      lastRelayFingerprint: r.last_relay_fingerprint ?? null,
+      createdAt: r.created_at,
+      updatedAt: r.updated_at,
+      acceptedAt: r.accepted_at ?? null,
+    }
+  }
+
+  private mapStageCheck(r: any): StageCheck {
+    return {
+      id: r.id,
+      roomId: r.room_id,
+      stageId: r.stage_id,
+      stageRevision: r.stage_revision,
+      iteration: r.iteration,
+      managerMemberId: r.manager_member_id,
+      verdict: r.verdict,
+      criteriaResults: JSON.parse(r.criteria_results ?? "[]"),
+      integrationSummary: r.integration_summary ?? "",
+      testedRevision: r.tested_revision ?? null,
+      artifactRefs: JSON.parse(r.artifact_refs ?? "[]"),
+      remainingIssues: JSON.parse(r.remaining_issues ?? "[]"),
       createdAt: r.created_at,
     }
   }
@@ -410,6 +500,11 @@ export class RoomService {
       now,
       roomId,
     ).changes
+    const cancelledStages = this.store.run(
+      "UPDATE stages SET state = 'cancelled', updated_at = ? WHERE room_id = ? AND state NOT IN ('accepted','cancelled')",
+      now,
+      roomId,
+    ).changes
     this.store.run(
       `UPDATE runs SET state = 'running', updated_at = ?
        WHERE room_id = ? AND state = 'waiting_decision'
@@ -426,6 +521,7 @@ export class RoomService {
       revokedManagers: managers.length,
       cancelledTasks,
       cancelledDecisions,
+      cancelledStages,
       cancelledDeliveries,
     })
     return { revokedManagers: managers.length, cancelledTasks, cancelledDecisions, cancelledDeliveries }
@@ -476,6 +572,7 @@ export class RoomService {
       this.store.run("UPDATE runs SET state = 'cancelled', updated_at = ? WHERE room_id = ? AND state NOT IN ('completed','cancelled')", now, roomId)
       this.store.run("UPDATE tasks SET state = 'cancelled', updated_at = ? WHERE room_id = ? AND state NOT IN ('done','failed','cancelled')", now, roomId)
       this.store.run("UPDATE decisions SET state = 'cancelled', resolved_at = ? WHERE room_id = ? AND state = 'pending'", now, roomId)
+      this.store.run("UPDATE stages SET state = 'cancelled', updated_at = ? WHERE room_id = ? AND state NOT IN ('accepted','cancelled')", now, roomId)
       this.audit(roomId, actor, "room.archive")
     })
     return this.getRoomRow(roomId)
@@ -495,10 +592,12 @@ export class RoomService {
     this.store.transaction(() => {
       const room = this.getRoomRow(roomId)
       if (room.archivedAt === null) throw new RoomError("room_not_archived", "Archive the room before permanently deleting it")
+      this.store.run("DELETE FROM stage_checks WHERE room_id = ?", roomId)
       this.store.run("DELETE FROM resolutions WHERE request_id IN (SELECT id FROM decisions WHERE room_id = ?)", roomId)
       this.store.run("DELETE FROM reports WHERE room_id = ?", roomId)
       this.store.run("DELETE FROM tasks WHERE room_id = ?", roomId)
       this.store.run("DELETE FROM decisions WHERE room_id = ?", roomId)
+      this.store.run("DELETE FROM stages WHERE room_id = ?", roomId)
       this.store.run("DELETE FROM deliveries WHERE room_id = ?", roomId)
       this.store.run("DELETE FROM messages WHERE room_id = ?", roomId)
       this.store.run("DELETE FROM artifacts WHERE room_id = ?", roomId)
@@ -689,6 +788,13 @@ export class RoomService {
       )
       this.audit(roomId, actor, "management.setManager", { from: prev, to: memberId, targetRole: target.role })
     })
+    // New Manager takes over pending stage duties; old Manager deliveries were cancelled above.
+    this.store.run(
+      "UPDATE stages SET no_progress_count = 0, last_relay_fingerprint = NULL, updated_at = ? WHERE room_id = ? AND state NOT IN ('accepted','cancelled')",
+      this.now(),
+      roomId,
+    )
+    void this.scheduleReconcile(roomId, "manager_changed").catch(() => {})
     return { room: this.getRoomRow(roomId), manager: this.getMemberRow(memberId) }
   }
 
@@ -738,6 +844,8 @@ export class RoomService {
       now,
       now,
     )
+    const activeStage = this.getActiveStage(roomId)
+    if (activeStage) this.store.run("UPDATE runs SET stage_id = ? WHERE id = ?", activeStage.id, id)
     this.audit(roomId, actor, "run.start", { runId: id, objective })
     return this.getRunRow(id)
   }
@@ -785,6 +893,7 @@ export class RoomService {
     }
     this.store.run("UPDATE runs SET state = 'running', updated_at = ? WHERE id = ?", this.now(), runId)
     this.audit(run.roomId, actor, "run.resume", { runId })
+    void this.scheduleReconcile(run.roomId, "run_resumed").catch(() => {})
     return this.getRunRow(runId)
   }
 
@@ -806,7 +915,9 @@ export class RoomService {
       )
       this.audit(run.roomId, actor, "run.addBudget", { runId, extraWakes })
     })
-    return this.getRunRow(runId)
+    const updated = this.getRunRow(runId)
+    void this.scheduleReconcile(updated.roomId, "budget_added").catch(() => {})
+    return updated
   }
 
   cancelRun(runId: ID, actor = "human"): WorkRun {
@@ -1047,7 +1158,7 @@ export class RoomService {
   ): Promise<{ queued: number; skipped: Array<{ memberId: ID; reason: string }> }> {
     const skipped: Array<{ memberId: ID; reason: string }> = []
     const planned: Array<{ deliveryId: ID; member: RoomMember }> = []
-    const humanInitiated = message.senderKind === "human" ? (humanOrigin ?? "human_manual") : null
+    const humanInitiated = humanOrigin
     this.store.transaction(() => {
       for (const member of members) {
         if (member.leftAt !== null) {
@@ -1128,6 +1239,7 @@ export class RoomService {
     artifactRefs?: ID[]
     allowMentionAll?: boolean
     origin?: string
+    wakeOrigin?: string
     passive?: boolean
   }): Promise<{ message: RoomMessage; deliveries: { queued: number; skipped: Array<{ memberId: ID; reason: string }> } }> {
     const room = this.requireWritableRoom(input.roomId)
@@ -1214,7 +1326,7 @@ export class RoomService {
         (m) =>
           `[Room "${room.name}" | ${senderName} -> @${m.name}${kind === "reply" ? " (reply)" : ""}]\n${text}\n` +
           `expects_reply: ${message.expectsReply}. Reply with the room tools (room_send / room_task_report); do not send acknowledgements.`,
-        input.senderKind === "human" ? (input.origin ?? "human_manual") : null,
+        input.senderKind === "human" ? (input.origin ?? "human_manual") : (input.wakeOrigin ?? null),
       )
     }
     return { message, deliveries }
@@ -1254,6 +1366,18 @@ export class RoomService {
     if (worker.role !== "worker") throw new RoomError("invalid_worker", "Tasks can only be assigned to workers")
     if (worker.reportsTo !== manager.id) throw new RoomError("not_report", "Worker does not report to this manager")
     const run = this.ensureRun(input.roomId)
+    const activeStage = this.getActiveStage(input.roomId)
+    if (activeStage) {
+      if (activeStage.state === "awaiting_acceptance") {
+        throw new RoomError("stage_awaiting_acceptance", "Stage is awaiting human acceptance; task changes are frozen")
+      }
+      if (activeStage.state === "planning") {
+        throw new RoomError("stage_not_planned", "Call room_stage_plan with acceptance criteria before assigning tasks")
+      }
+      if (activeStage.autoPaused) {
+        throw new RoomError("stage_auto_paused", "Stage auto-progression is paused; ask the human to resume the stage")
+      }
+    }
     if (run.state !== "running") throw new RoomError("run_not_running", `Run state is ${run.state}`)
     const activeTasks = this.store.get(
       `SELECT COUNT(*) AS c FROM tasks WHERE assigned_to_member_id = ? AND state IN ('assigned','running','blocked','waiting_decision','review')`,
@@ -1271,6 +1395,8 @@ export class RoomService {
       id,
       roomId: input.roomId,
       runId: run.id,
+      stageId: activeStage?.id ?? null,
+      iteration: activeStage?.iteration ?? null,
       assignedByMemberId: manager.id,
       assignedToMemberId: worker.id,
       objective,
@@ -1286,11 +1412,13 @@ export class RoomService {
       updatedAt: now,
     }
     this.store.run(
-      `INSERT INTO tasks (id, room_id, run_id, assigned_by_member_id, assigned_to_member_id, objective, acceptance_criteria, allowed_scope, forbidden_actions, state, completion_mode, review_round, attempt_count, chain_id, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'assigned', ?, 0, 1, ?, ?, ?)`,
+      `INSERT INTO tasks (id, room_id, run_id, stage_id, iteration, assigned_by_member_id, assigned_to_member_id, objective, acceptance_criteria, allowed_scope, forbidden_actions, state, completion_mode, review_round, attempt_count, chain_id, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'assigned', ?, 0, 1, ?, ?, ?)`,
       id,
       input.roomId,
       run.id,
+      activeStage?.id ?? null,
+      activeStage?.iteration ?? null,
       manager.id,
       worker.id,
       objective,
@@ -1302,6 +1430,7 @@ export class RoomService {
       now,
       now,
     )
+    if (activeStage) this.bumpStageProgress(activeStage.id, now, { resetRelay: true, state: "executing" })
     const text =
       `Task ${id} assigned to ${worker.name}.\nObjective: ${objective}\n` +
       `Acceptance: ${task.acceptanceCriteria.join("; ") || "(none provided)"}\n` +
@@ -1340,6 +1469,9 @@ export class RoomService {
     if (!text) throw new RoomError("empty_report", "Report text is required")
     const now = this.now()
     const manager = this.findManagerOf(worker)
+    const taskStage = task.stageId
+      ? (this.store.get("SELECT id, state, auto_paused FROM stages WHERE id = ?", task.stageId) as { id?: ID; auto_paused?: number } | undefined)
+      : undefined
     let nextState: TaskState = task.state
     let wakeManager = false
     switch (input.type) {
@@ -1365,6 +1497,7 @@ export class RoomService {
         wakeManager = true
         break
     }
+    if (taskStage?.auto_paused) wakeManager = false
     const reportId = this.id("rep")
     this.store.run(
       "INSERT INTO reports (id, room_id, task_id, worker_member_id, manager_member_id, type, text, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
@@ -1378,6 +1511,7 @@ export class RoomService {
       now,
     )
     this.store.run("UPDATE tasks SET state = ?, updated_at = ? WHERE id = ?", nextState, now, task.id)
+    if (taskStage?.id) this.bumpStageProgress(taskStage.id, now, taskStage.auto_paused ? {} : { state: "executing" })
     let deliveries: { queued: number; skipped: Array<{ memberId: ID; reason: string }> } = { queued: 0, skipped: [] }
     if (wakeManager && manager) {
       const sent = await this.sendMessage({
@@ -1393,6 +1527,7 @@ export class RoomService {
       })
       deliveries = sent.deliveries
     }
+    void this.scheduleReconcile(task.roomId, "task_report").catch(() => {})
     return {
       report: this.mapReport(this.store.get("SELECT * FROM reports WHERE id = ?", reportId)),
       task: this.getTaskRow(task.id),
@@ -1418,15 +1553,37 @@ export class RoomService {
     this.requireWritableRoom(task.roomId)
     const manager = this.requireRole(task.roomId, input.managerMemberId, ["manager"])
     if (["done", "failed", "cancelled"].includes(task.state)) throw new RoomError("task_closed", `Task is already ${task.state}`)
+    if (this.getActiveStage(task.roomId)?.autoPaused) {
+      throw new RoomError("stage_auto_paused", "Stage auto-progression is paused; ask the human to resume the stage")
+    }
+    if (task.stageId) {
+      const stage = this.stageRecord(task.stageId)
+      if (stage?.state === "awaiting_acceptance") {
+        throw new RoomError("stage_awaiting_acceptance", "Stage is awaiting human acceptance; task changes are frozen")
+      }
+    }
     const now = this.now()
     const note = input.note?.trim() ?? ""
+    const updateStageAfterTask = () => {
+      if (!task.stageId) return
+      const stage = this.stageRecord(task.stageId)
+      if (!stage || !["executing", "reviewing", "verifying"].includes(stage.state)) return
+      const open = this.store.get(
+        "SELECT COUNT(*) AS c FROM tasks WHERE stage_id = ? AND state IN ('assigned','running','blocked','waiting_decision','review')",
+        task.stageId,
+      ) as any
+      const nextStageState: StageState = Number(open?.c ?? 0) > 0 ? "executing" : "verifying"
+      this.bumpStageProgress(task.stageId, now, { resetRelay: true, state: nextStageState })
+    }
     if (input.decision === "approve") {
       if (task.state !== "review") throw new RoomError("task_not_in_review", "Only a task in review can be approved")
       this.store.run("UPDATE tasks SET state = 'done', updated_at = ? WHERE id = ?", now, task.id)
+      updateStageAfterTask()
       return { task: this.getTaskRow(task.id), message: null, deliveries: { queued: 0, skipped: [] } }
     }
     if (input.decision === "cancel") {
       this.store.run("UPDATE tasks SET state = 'cancelled', updated_at = ? WHERE id = ?", now, task.id)
+      updateStageAfterTask()
       return { task: this.getTaskRow(task.id), message: null, deliveries: { queued: 0, skipped: [] } }
     }
     // rework
@@ -1463,11 +1620,826 @@ export class RoomService {
       const reason = sent.deliveries.skipped[0]?.reason ?? "wake_skipped"
       throw new RoomError("wake_failed", `Worker was not woken (${reason}); rework was not sent`)
     }
+    updateStageAfterTask()
     return { task: this.getTaskRow(task.id), message: sent.message, deliveries: sent.deliveries }
+  }
+
+  private stageRecord(stageId: ID): Stage | undefined {
+    const row = this.store.get("SELECT * FROM stages WHERE id = ?", stageId)
+    return row ? this.mapStage(row) : undefined
   }
 
   listReports(taskId: ID): WorkReport[] {
     return this.store.all("SELECT * FROM reports WHERE task_id = ? ORDER BY created_at", taskId).map((r) => this.mapReport(r))
+  }
+
+  // ---------- stages (v0.3 stage orchestrator) ----------
+
+  getActiveStage(roomId: ID): Stage | undefined {
+    const row = this.store.get(
+      "SELECT * FROM stages WHERE room_id = ? AND state IN ('planning','executing','reviewing','verifying','awaiting_acceptance') ORDER BY created_at DESC LIMIT 1",
+      roomId,
+    )
+    return row ? this.mapStage(row) : undefined
+  }
+
+  getStage(stageId: ID): Stage {
+    const row = this.store.get("SELECT * FROM stages WHERE id = ?", stageId)
+    if (!row) throw new RoomError("stage_not_found", `Stage not found: ${stageId}`)
+    return this.mapStage(row)
+  }
+
+  listStages(roomId: ID): Stage[] {
+    return this.store.all("SELECT * FROM stages WHERE room_id = ? ORDER BY created_at DESC", roomId).map((r) => this.mapStage(r))
+  }
+
+  listStageChecks(stageId: ID): StageCheck[] {
+    return this.store
+      .all("SELECT * FROM stage_checks WHERE stage_id = ? ORDER BY created_at DESC, id DESC", stageId)
+      .map((r) => this.mapStageCheck(r))
+  }
+
+  private normalizeCriteria(input: Array<{ id?: string; description?: string; required?: boolean }> | undefined): AcceptanceCriterion[] {
+    if (!Array.isArray(input) || input.length === 0) throw new RoomError("invalid_criteria", "At least one acceptance criterion is required")
+    if (input.length > 30) throw new RoomError("invalid_criteria", "Too many acceptance criteria (max 30)")
+    const ids = new Set<string>()
+    return input.map((c, index) => {
+      const description = String(c?.description ?? "").trim()
+      if (!description) throw new RoomError("invalid_criteria", "Criterion description is required")
+      const id = String(c?.id ?? `c${index + 1}`).trim() || `c${index + 1}`
+      if (ids.has(id)) throw new RoomError("invalid_criteria", `Duplicate criterion id: ${id}`)
+      ids.add(id)
+      return { id, description, required: c?.required !== false }
+    })
+  }
+
+  private ensureStageRun(stage: Stage, actor: string): WorkRun {
+    let run = this.getActiveRun(stage.roomId)
+    if (!run) {
+      run = this.startRun(stage.roomId, stage.goal || this.getRoomRow(stage.roomId).objective, {}, actor)
+    }
+    if (run.stageId !== stage.id) {
+      this.store.run("UPDATE runs SET stage_id = ?, updated_at = ? WHERE id = ?", stage.id, this.now(), run.id)
+      run = this.getRunRow(run.id)
+    }
+    return run
+  }
+
+  /** Human (or RPC) creates a stage in planning; the Manager then calls room_stage_plan. */
+  async startStage(input: { roomId: ID; goal: string; maxIterations?: number; actor?: string }): Promise<{ stage: Stage; run: WorkRun | null }> {
+    const room = this.requireWritableRoom(input.roomId)
+    if (room.mode !== "managed" || !room.rootManagerMemberId) {
+      throw new RoomError("manager_required", "Starting a stage requires a managed room with a Manager")
+    }
+    const manager = this.getMemberRow(room.rootManagerMemberId)
+    if (manager.leftAt !== null || manager.role !== "manager") throw new RoomError("manager_required", "Manager is not active")
+    const goal = String(input.goal ?? "").trim()
+    if (!goal) throw new RoomError("invalid_stage", "Stage goal is required")
+    const maxIterations = input.maxIterations ?? 5
+    if (!Number.isInteger(maxIterations) || maxIterations < 1 || maxIterations > 50) {
+      throw new RoomError("invalid_stage", "maxIterations must be an integer in [1, 50]")
+    }
+    if (this.getActiveStage(input.roomId)) throw new RoomError("stage_active", "Room already has an active stage")
+    const id = this.id("stage")
+    const now = this.now()
+    try {
+      this.store.run(
+        `INSERT INTO stages (id, room_id, goal, state, criteria, iteration, max_iterations, revision, auto_paused, no_progress_count, last_relay_fingerprint, created_at, updated_at, accepted_at)
+         VALUES (?, ?, ?, 'planning', '[]', 1, ?, 1, 0, 0, NULL, ?, ?, NULL)`,
+        id,
+        input.roomId,
+        goal,
+        maxIterations,
+        now,
+        now,
+      )
+    } catch (error) {
+      if (String(error).toLowerCase().includes("unique")) throw new RoomError("stage_active", "Room already has an active stage")
+      throw error
+    }
+    this.audit(input.roomId, input.actor ?? "human", "stage.create", { stageId: id, goal, maxIterations })
+    const stage = this.getStage(id)
+    const run = this.ensureStageRun(stage, input.actor ?? "human")
+    await this.sendMessage({
+      roomId: input.roomId,
+      senderKind: "system",
+      kind: "mention",
+      text:
+        `[Stage created by human] Goal: ${goal}\n` +
+        `Call room_stage_plan with concrete, verifiable acceptance criteria for this goal, then assign tasks with room_task_assign. ` +
+        `Do not end your turn until the plan is submitted and work is assigned (or you raised room_decision_request).`,
+      targets: [manager.id],
+      expectsReply: "yes",
+      chainId: this.id("chain"),
+      depth: 0,
+      wakeOrigin: "human_stage_start",
+    })
+    return { stage: this.getStage(id), run: this.getRunRow(run.id) }
+  }
+
+  async stagePlan(input: {
+    roomId: ID
+    managerMemberId: ID
+    goal?: string
+    criteria: Array<{ id?: string; description?: string; required?: boolean }>
+    maxIterations?: number
+  }): Promise<{ stage: Stage; run: WorkRun | null }> {
+    const manager = this.requireRole(input.roomId, input.managerMemberId, ["manager"])
+    const room = this.requireWritableRoom(input.roomId)
+    const root = room.rootManagerMemberId ? this.getMemberRow(room.rootManagerMemberId) : null
+    if (!root || root.leftAt !== null || root.id !== manager.id) {
+      throw new RoomError("forbidden", "Only the root Manager can plan the stage")
+    }
+    const criteria = this.normalizeCriteria(input.criteria)
+    const maxIterations = input.maxIterations ?? 5
+    if (!Number.isInteger(maxIterations) || maxIterations < 1 || maxIterations > 50) {
+      throw new RoomError("invalid_stage", "maxIterations must be an integer in [1, 50]")
+    }
+    const now = this.now()
+    let stageId: ID = ""
+    let created = false
+    this.store.transaction(() => {
+      const active = this.getActiveStage(input.roomId)
+      if (active) {
+        if (active.state !== "planning") {
+          throw new RoomError("stage_active", `Stage ${active.id} is already ${active.state}; acceptance criteria are frozen after planning`)
+        }
+        const goal = String(input.goal ?? active.goal).trim()
+        if (!goal) throw new RoomError("invalid_stage", "Stage goal is required")
+        this.store.run(
+          `UPDATE stages SET goal = ?, state = 'executing', criteria = ?, iteration = 1, max_iterations = ?, revision = revision + 1,
+             auto_paused = 0, no_progress_count = 0, last_relay_fingerprint = NULL, updated_at = ? WHERE id = ?`,
+          goal,
+          JSON.stringify(criteria),
+          maxIterations,
+          now,
+          active.id,
+        )
+        stageId = active.id
+      } else {
+        const goal = String(input.goal ?? "").trim()
+        if (!goal) throw new RoomError("invalid_stage", "Stage goal is required")
+        stageId = this.id("stage")
+        created = true
+        try {
+          this.store.run(
+            `INSERT INTO stages (id, room_id, goal, state, criteria, iteration, max_iterations, revision, auto_paused, no_progress_count, last_relay_fingerprint, created_at, updated_at, accepted_at)
+             VALUES (?, ?, ?, 'executing', ?, 1, ?, 1, 0, 0, NULL, ?, ?, NULL)`,
+            stageId,
+            input.roomId,
+            goal,
+            JSON.stringify(criteria),
+            maxIterations,
+            now,
+            now,
+          )
+        } catch (error) {
+          if (String(error).toLowerCase().includes("unique")) throw new RoomError("stage_active", "Room already has an active stage")
+          throw error
+        }
+      }
+      this.store.run(
+        "UPDATE tasks SET stage_id = ?, iteration = 1 WHERE room_id = ? AND stage_id IS NULL AND state IN ('assigned','running','blocked','waiting_decision','review')",
+        stageId,
+        input.roomId,
+      )
+      this.audit(input.roomId, "manager", "stage.plan", { stageId, created, criteriaCount: criteria.length, maxIterations })
+    })
+    const stage = this.getStage(stageId)
+    const run = this.ensureStageRun(stage, "system")
+    return { stage: this.getStage(stage.id), run }
+  }
+
+  private validateEvidenceRefs(roomId: ID, refs: string[]): void {
+    for (const ref of refs) {
+      const value = String(ref ?? "").trim()
+      if (!value) throw new RoomError("invalid_evidence_ref", "Evidence refs must be non-empty strings")
+      const exists =
+        this.store.get("SELECT id FROM tasks WHERE id = ? AND room_id = ?", value, roomId) ||
+        this.store.get("SELECT id FROM reports WHERE id = ? AND room_id = ?", value, roomId) ||
+        this.store.get("SELECT id FROM artifacts WHERE id = ? AND room_id = ?", value, roomId)
+      if (!exists) throw new RoomError("invalid_evidence_ref", `Evidence ref ${value} does not exist in this room`)
+    }
+  }
+
+  private createStageIncident(
+    roomId: ID,
+    runId: ID,
+    stageId: ID | null,
+    stageRevision: number | null,
+    title: string,
+    summary: string,
+    reason: string,
+    impact: string,
+    options: DecisionOption[],
+    recommended: string,
+    now: number,
+  ): ID | null {
+    const room = this.getRoomRow(roomId)
+    const managerId = room.rootManagerMemberId
+    const manager = managerId
+      ? (this.store.get("SELECT id FROM members WHERE id = ? AND room_id = ? AND left_at IS NULL AND role = 'manager'", managerId, roomId) as { id?: ID } | undefined)
+      : undefined
+    if (!manager?.id) return null
+    if (stageId) {
+      const existing = this.store.get(
+        "SELECT id FROM decisions WHERE room_id = ? AND stage_id = ? AND state = 'pending' AND category = 'incident' AND title = ? LIMIT 1",
+        roomId,
+        stageId,
+        title,
+      ) as { id?: ID } | undefined
+      if (existing?.id) return existing.id
+    }
+    const id = this.id("dec")
+    this.store.run(
+      `INSERT INTO decisions (id, room_id, run_id, stage_id, stage_revision, source_member_id, submitted_by_manager_id, task_ids, category, title, summary, reason_for_escalation, impact_if_deferred, options, recommended_option_id, blocking_scope, state, revision, created_at, resolved_at, test_payload)
+       VALUES (?, ?, ?, ?, ?, ?, ?, '[]', 'incident', ?, ?, ?, ?, ?, ?, 'none', 'pending', 1, ?, NULL, NULL)`,
+      id,
+      roomId,
+      runId,
+      stageId,
+      stageRevision,
+      manager.id,
+      manager.id,
+      title,
+      summary,
+      reason,
+      impact,
+      JSON.stringify(options),
+      recommended,
+      now,
+    )
+    this.audit(roomId, "system", "stage.incident", { stageId, decisionId: id, title })
+    return id
+  }
+
+  async stageCheck(input: {
+    roomId: ID
+    managerMemberId: ID
+    verdict: StageVerdict
+    criteriaResults: Array<{ criterionId?: string; result?: string; evidenceRefs?: string[]; explanation?: string }>
+    integrationSummary?: string
+    testedRevision?: string | null
+    artifactRefs?: string[]
+    remainingIssues?: string[]
+    stageRevision?: number | null
+  }): Promise<{ check: StageCheck; stage: Stage; decision: DecisionRequest | null }> {
+    const manager = this.requireRole(input.roomId, input.managerMemberId, ["manager"])
+    const room = this.requireWritableRoom(input.roomId)
+    const root = room.rootManagerMemberId ? this.getMemberRow(room.rootManagerMemberId) : null
+    if (!root || root.leftAt !== null || root.id !== manager.id) {
+      throw new RoomError("forbidden", "Only the root Manager can check the stage")
+    }
+    const stage = this.getActiveStage(input.roomId)
+    if (!stage) throw new RoomError("stage_not_found", "No active stage")
+    if (stage.state === "planning") throw new RoomError("stage_not_planned", "Call room_stage_plan with acceptance criteria first")
+    if (stage.state === "awaiting_acceptance") throw new RoomError("stage_awaiting_acceptance", "Stage is already awaiting human acceptance")
+    if (!["executing", "reviewing", "verifying"].includes(stage.state)) throw new RoomError("stage_not_checkable", `Stage is ${stage.state}`)
+    if (stage.autoPaused) throw new RoomError("stage_auto_paused", "Stage auto-progression is paused; ask the human to resume the stage")
+    if (this.store.get("SELECT id FROM decisions WHERE room_id = ? AND state = 'pending' LIMIT 1", input.roomId)) {
+      throw new RoomError("pending_decisions", "Resolve pending human decisions before submitting a stage check")
+    }
+    if (input.stageRevision == null) {
+      throw new RoomError("stage_revision_required", "stageRevision is required; read the current revision from room_tasks or the briefing")
+    }
+    if (!Number.isInteger(Number(input.stageRevision)) || Number(input.stageRevision) !== stage.revision) {
+      throw new RoomError("stage_revision_mismatch", `Expected stage revision ${stage.revision}`)
+    }
+    if (!["pass", "fail", "blocked"].includes(input.verdict)) throw new RoomError("invalid_verdict", "verdict must be pass, fail or blocked")
+    const integrationSummary = String(input.integrationSummary ?? "").trim()
+    if (!integrationSummary) throw new RoomError("invalid_check", "integrationSummary is required")
+    const artifactRefs = Array.isArray(input.artifactRefs) ? input.artifactRefs.map((s) => String(s).trim()).filter(Boolean) : []
+    this.validateEvidenceRefs(input.roomId, artifactRefs)
+    const remainingIssues = Array.isArray(input.remainingIssues)
+      ? input.remainingIssues.map((s) => String(s).trim()).filter(Boolean)
+      : []
+    const criteriaResults: CriterionResult[] = []
+    const seenCriteria = new Set<string>()
+    for (const raw of Array.isArray(input.criteriaResults) ? input.criteriaResults : []) {
+      const criterionId = String(raw?.criterionId ?? "")
+      if (!stage.criteria.some((c) => c.id === criterionId)) {
+        throw new RoomError("invalid_criterion", `Unknown criterion: ${criterionId}`)
+      }
+      if (seenCriteria.has(criterionId)) throw new RoomError("invalid_criterion", `Duplicate criterion result: ${criterionId}`)
+      seenCriteria.add(criterionId)
+      const result = String(raw?.result ?? "") as CriterionResultValue
+      if (!["pass", "fail", "unverified"].includes(result)) {
+        throw new RoomError("invalid_criterion", `Invalid result for ${criterionId}: ${String(raw?.result)}`)
+      }
+      const evidenceRefs = Array.isArray(raw?.evidenceRefs) ? raw!.evidenceRefs.map((s) => String(s).trim()).filter(Boolean) : []
+      this.validateEvidenceRefs(input.roomId, evidenceRefs)
+      const explanation = String(raw?.explanation ?? "").trim()
+      if (result === "pass" && (!explanation || evidenceRefs.length === 0)) {
+        throw new RoomError("criterion_evidence_required", `Passing criterion ${criterionId} needs non-empty explanation and evidenceRefs`)
+      }
+      criteriaResults.push({ criterionId, result, evidenceRefs, explanation })
+    }
+    if (input.verdict === "pass") {
+      for (const criterion of stage.criteria) {
+        const result = criteriaResults.find((r) => r.criterionId === criterion.id)
+        if (criterion.required && (!result || result.result !== "pass")) {
+          throw new RoomError("required_criteria_not_passed", `Required criterion ${criterion.id} (${criterion.description}) is not pass`)
+        }
+        if (!criterion.required && result && result.result === "pass" && result.evidenceRefs.length === 0) {
+          throw new RoomError("criterion_evidence_required", `Passing criterion ${criterion.id} needs evidenceRefs`)
+        }
+      }
+      const openTask = this.store.get(
+        "SELECT id FROM tasks WHERE room_id = ? AND state IN ('assigned','running','blocked','waiting_decision','review') LIMIT 1",
+        input.roomId,
+      )
+      if (openTask) throw new RoomError("stage_tasks_open", "All active room tasks must be closed before a pass check")
+      const pending = this.store.get("SELECT id FROM decisions WHERE room_id = ? AND state = 'pending' LIMIT 1", input.roomId)
+      if (pending) throw new RoomError("pending_decisions", "Resolve pending human decisions before submitting a pass stage check")
+    } else {
+      const anyBad = criteriaResults.some((r) => r.result !== "pass")
+      if (remainingIssues.length === 0 && !anyBad) {
+        throw new RoomError("invalid_check", "A fail/blocked check needs remainingIssues or a non-pass criterion result")
+      }
+    }
+    const checkId = this.id("chk")
+    const now = this.now()
+    const run = this.ensureRun(input.roomId)
+    let decisionId: ID | null = null
+    this.store.transaction(() => {
+      const current = this.getStage(stage.id)
+      if (!["executing", "reviewing", "verifying"].includes(current.state)) {
+        throw new RoomError("stage_not_checkable", `Stage is ${current.state}`)
+      }
+      if (input.stageRevision != null && Number(input.stageRevision) !== current.revision) {
+        throw new RoomError("stage_revision_mismatch", `Expected stage revision ${current.revision}`)
+      }
+      this.store.run(
+        `INSERT INTO stage_checks (id, room_id, stage_id, stage_revision, iteration, manager_member_id, verdict, criteria_results, integration_summary, tested_revision, artifact_refs, remaining_issues, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        checkId,
+        input.roomId,
+        current.id,
+        current.revision,
+        current.iteration,
+        manager.id,
+        input.verdict,
+        JSON.stringify(criteriaResults),
+        integrationSummary,
+        input.testedRevision != null ? String(input.testedRevision) : null,
+        JSON.stringify(artifactRefs),
+        JSON.stringify(remainingIssues),
+        now,
+      )
+      if (input.verdict === "pass") {
+        const id = this.id("dec")
+        decisionId = id
+        const options: DecisionOption[] = [
+          { id: "accept", label: "确认验收", description: "阶段通过，结束本轮自动推进", recommended: true },
+          { id: "rework", label: "要求继续修改", description: "不通过，进入下一轮修改" },
+        ]
+        this.store.run(
+          `INSERT INTO decisions (id, room_id, run_id, stage_id, stage_revision, source_member_id, submitted_by_manager_id, task_ids, category, title, summary, reason_for_escalation, impact_if_deferred, options, recommended_option_id, blocking_scope, state, revision, created_at, resolved_at, test_payload)
+           VALUES (?, ?, ?, ?, ?, ?, ?, '[]', 'stage_acceptance', ?, ?, ?, ?, ?, 'accept', 'room', 'pending', 1, ?, NULL, NULL)`,
+          id,
+          input.roomId,
+          run.id,
+          current.id,
+          current.revision,
+          manager.id,
+          manager.id,
+          `${STAGE_ACCEPTANCE_TITLE_PREFIX}${current.goal}`,
+          integrationSummary,
+          `Manager 完成第 ${current.iteration}/${current.maxIterations} 轮阶段集成检查：${integrationSummary}`,
+          "阶段保持待验收，不会自动进入下一阶段",
+          JSON.stringify(options),
+          now,
+        )
+        this.store.run("UPDATE stages SET state = 'awaiting_acceptance', updated_at = ? WHERE id = ?", now, current.id)
+        this.store.run("UPDATE runs SET state = 'waiting_decision', updated_at = ? WHERE id = ? AND state = 'running'", now, run.id)
+      } else if (input.verdict === "blocked") {
+        // Blocked check does not consume an iteration; Manager must resolve blockers first.
+        this.store.run("UPDATE stages SET state = 'executing', updated_at = ? WHERE id = ?", now, current.id)
+      } else {
+        const nextIteration = current.iteration + 1
+        this.store.run(
+          `UPDATE stages SET state = 'executing', iteration = ?, revision = revision + 1, auto_paused = 0,
+             no_progress_count = 0, last_relay_fingerprint = NULL, updated_at = ? WHERE id = ?`,
+          nextIteration,
+          now,
+          current.id,
+        )
+        if (nextIteration > current.maxIterations) {
+          decisionId = this.createStageIncident(
+            input.roomId,
+            run.id,
+            current.id,
+            current.revision + 1,
+            STAGE_ITERATION_LIMIT_TITLE,
+            `阶段「${current.goal}」第 ${current.iteration}/${current.maxIterations} 轮检查未通过，已达到迭代上限。`,
+            "阶段迭代达到上限",
+            "自动推进已停止；继续需要人工追加迭代额度",
+            [
+              { id: "continue", label: "追加 1 轮迭代并继续", description: "提高阶段迭代上限 1 轮并唤醒 Manager 规划下一轮", recommended: true },
+              { id: "ack", label: "先停在这里", description: "暂停自动推进，不唤醒任何人" },
+            ],
+            "continue",
+            now,
+          )
+        }
+      }
+      this.audit(input.roomId, "manager", "stage.check", { stageId: stage.id, checkId, verdict: input.verdict, iteration: current.iteration })
+    })
+    try {
+      await this.sendMessage({
+        roomId: input.roomId,
+        senderKind: "member",
+        senderMemberId: manager.id,
+        kind: "post",
+        text: `[Stage check | ${input.verdict}] iteration ${stage.iteration}/${stage.maxIterations} · ${integrationSummary}`,
+        expectsReply: "no",
+        chainId: run.id,
+      })
+    } catch {}
+    const check = this.mapStageCheck(this.store.get("SELECT * FROM stage_checks WHERE id = ?", checkId))
+    const decision = decisionId ? this.getDecisionRow(decisionId) : null
+    return { check, stage: this.getStage(stage.id), decision }
+  }
+
+  progressFingerprint(stage: Stage): string {
+    const tasks = this.store.all(
+      "SELECT id, state, assigned_to_member_id, review_round, attempt_count, objective, iteration FROM tasks WHERE stage_id = ? ORDER BY id",
+      stage.id,
+    ) as Array<Record<string, any>>
+    const latestCheck = this.store.get(
+      "SELECT verdict, criteria_results, integration_summary, tested_revision, artifact_refs, remaining_issues FROM stage_checks WHERE stage_id = ? ORDER BY created_at DESC, id DESC LIMIT 1",
+      stage.id,
+    ) as Record<string, any> | undefined
+    const payload = {
+      goal: stage.goal,
+      criteria: stage.criteria.map((c) => ({ id: c.id, description: c.description, required: c.required })),
+      iteration: stage.iteration,
+      maxIterations: stage.maxIterations,
+      tasks: tasks.map((t) => ({
+        id: t.id,
+        state: t.state,
+        assignedTo: t.assigned_to_member_id,
+        reviewRound: t.review_round,
+        attemptCount: t.attempt_count,
+        objective: t.objective,
+        iteration: t.iteration,
+      })),
+      check: latestCheck
+        ? {
+            verdict: latestCheck.verdict,
+            criteria: JSON.parse(latestCheck.criteria_results ?? "[]"),
+            summary: latestCheck.integration_summary,
+            testedRevision: latestCheck.tested_revision,
+            artifacts: JSON.parse(latestCheck.artifact_refs ?? "[]"),
+            issues: JSON.parse(latestCheck.remaining_issues ?? "[]"),
+          }
+        : null,
+    }
+    return createHash("sha1").update(JSON.stringify(payload)).digest("hex")
+  }
+
+  getStageObligation(roomId: ID): StageObligation {
+    const room = this.getRoomRow(roomId)
+    const stage = this.getActiveStage(roomId) ?? null
+    const run = this.getActiveRun(roomId) ?? null
+    if (room.archivedAt !== null || room.mode !== "managed" || !room.rootManagerMemberId) {
+      return { stage, action: "NONE", manager: null, run, detail: "room_not_managed" }
+    }
+    const manager = this.getMemberRow(room.rootManagerMemberId)
+    if (manager.leftAt !== null || manager.role !== "manager") return { stage, action: "NONE", manager: null, run, detail: "manager_inactive" }
+    if (!stage) return { stage: null, action: "NONE", manager, run, detail: "no_stage" }
+    if (stage.state === "awaiting_acceptance") return { stage, action: "WAIT_HUMAN", manager, run }
+    if (stage.state === "accepted" || stage.state === "cancelled") return { stage, action: "NONE", manager, run, detail: `stage_${stage.state}` }
+    if (stage.autoPaused) return { stage, action: "NONE", manager, run, detail: "auto_paused" }
+    const pending = this.store.get("SELECT id FROM decisions WHERE room_id = ? AND state = 'pending' LIMIT 1", roomId)
+    if (pending) return { stage, action: "WAIT_HUMAN", manager, run }
+    if (!run) return { stage, action: "NONE", manager, run, detail: "no_run" }
+    if (run.stageId && run.stageId !== stage.id) return { stage, action: "NONE", manager, run, detail: "run_other_stage" }
+    if (run.state !== "running") return { stage, action: "NONE", manager, run, detail: `run_${run.state}` }
+    if (stage.state === "planning") return { stage, action: "PLAN_STAGE", manager, run }
+    const tasks = this.store.all("SELECT * FROM tasks WHERE stage_id = ? ORDER BY created_at", stage.id) as Array<Record<string, any>>
+    const activeStates = new Set(["assigned", "running", "blocked", "waiting_decision", "review"])
+    const open = tasks.filter((t) => activeStates.has(String(t.state)))
+    const hasBlockers = open.some((t) => t.state === "blocked" || t.state === "waiting_decision")
+    const hasReviews = open.some((t) => t.state === "review")
+    if (hasBlockers && hasReviews) return { stage, action: "TRIAGE_TASKS", manager, run }
+    if (hasBlockers) return { stage, action: "HANDLE_BLOCKERS", manager, run }
+    if (hasReviews) return { stage, action: "REVIEW_TASKS", manager, run }
+    if (open.length > 0) return { stage, action: "WAIT_WORKERS", manager, run }
+    const latest = this.store.get(
+      "SELECT verdict FROM stage_checks WHERE stage_id = ? AND stage_revision = ? AND iteration = ? ORDER BY created_at DESC, id DESC LIMIT 1",
+      stage.id,
+      stage.revision,
+      stage.iteration,
+    ) as { verdict?: string } | undefined
+    if (latest?.verdict === "blocked") return { stage, action: "HANDLE_BLOCKERS", manager, run, detail: "stage_check_blocked" }
+    if (latest?.verdict === "fail") return { stage, action: "PLAN_NEXT_ITERATION", manager, run }
+    if (latest?.verdict === "pass") return { stage, action: "WAIT_HUMAN", manager, run }
+    const iterationTasks = tasks.filter((t) => Number(t.iteration ?? 1) === stage.iteration)
+    const effectiveTasks = iterationTasks.filter((t) => t.state !== "cancelled")
+    if (effectiveTasks.some((t) => t.state === "failed")) return { stage, action: "HANDLE_BLOCKERS", manager, run }
+    if (effectiveTasks.length === 0) return { stage, action: "PLAN_NEXT_ITERATION", manager, run, detail: "no_tasks_for_iteration" }
+    return { stage, action: "VERIFY_STAGE", manager, run }
+  }
+
+  private stageRelayPrompt(ob: StageObligation, trigger: string): string {
+    const stage = ob.stage!
+    const header = `[Stage relay | ${ob.action} | trigger=${trigger}] Stage "${stage.goal}" iteration ${stage.iteration}/${stage.maxIterations} revision ${stage.revision}.`
+    const criteria = stage.criteria.map((c) => `- ${c.id}${c.required ? "" : " (optional)"}: ${c.description}`).join("\n")
+    const tasks = this.store.all(
+      "SELECT id, state, objective, assigned_to_member_id FROM tasks WHERE stage_id = ? ORDER BY created_at",
+      stage.id,
+    ) as Array<Record<string, any>>
+    const activeStates = new Set(["assigned", "running", "blocked", "waiting_decision", "review"])
+    const taskLines = tasks
+      .filter((t) => activeStates.has(String(t.state)))
+      .map((t) => `- ${t.id} [${t.state}] ${t.objective}`)
+      .join("\n")
+    if (ob.action === "PLAN_STAGE") {
+      return `${header}\nCall room_stage_plan with concrete, verifiable acceptance criteria for this goal, then assign tasks to Workers. Criteria so far:\n${criteria || "(none yet)"}`
+    }
+    if (ob.action === "REVIEW_TASKS") {
+      return `${header}\nTasks waiting for your review:\n${taskLines}\nCall room_task_review for each (approve/rework/cancel). When no open tasks remain, run the unified integration check and call room_stage_check with per-criterion evidence. Do not end your turn with just a plan.`
+    }
+    if (ob.action === "TRIAGE_TASKS") {
+      return `${header}\nYou have BOTH tasks waiting for review AND blocked work. Handle all of them in this pass — do not handle only one group:\n${taskLines}\nCall room_task_review for review tasks, reply/reassign/rework blocked tasks or escalate with room_decision_request, then continue.`
+    }
+    if (ob.action === "HANDLE_BLOCKERS") {
+      return `${header}\nBlocked work needs your action now:\n${taskLines || "(stage check is blocked — read the latest check issues via room_tasks)"}\nReply/reassign/rework as needed or call room_decision_request; then continue the stage. Do not just acknowledge.`
+    }
+    if (ob.action === "VERIFY_STAGE") {
+      return `${header}\nAll stage tasks for this iteration are closed. Run a unified integration check (merge/build/test against the shared workspace/version) and call room_stage_check with verdict pass/fail/blocked, per-criterion evidenceRefs, and integrationSummary. A pass submits a stage acceptance decision to the human. Criteria:\n${criteria}`
+    }
+    return `${header}\nNo active tasks remain for this iteration. Either assign the next batch of tasks with room_task_assign, or — only if the criteria are already met with real evidence — call room_stage_check now. If blocked, call room_decision_request. Do not end your turn with just a plan. Criteria:\n${criteria}`
+  }
+
+  async relayStageManager(
+    roomId: ID,
+    trigger: string,
+  ): Promise<{ action: ManagerNextAction; queued: boolean; reason?: string; decisionId?: ID }> {
+    if (this.disposed) return { action: "NONE", queued: false, reason: "disposed" }
+    type Claim = {
+      action: ManagerNextAction
+      stageId: ID
+      stageRevision: number
+      runId: ID
+      previousFingerprint: string | null
+      previousCount: number
+      fingerprint: string
+      count: number
+      deliveryId: ID
+      chainId: ID
+      messageId: ID
+      text: string
+      manager: RoomMember
+    }
+    type TxOutcome =
+      | { kind: "skip"; result: { action: ManagerNextAction; queued: boolean; reason?: string; decisionId?: ID } }
+      | { kind: "claim"; claim: Claim }
+    let outcome: TxOutcome
+    try {
+      outcome = this.store.transaction<TxOutcome>(() => {
+        // Re-evaluate everything inside BEGIN IMMEDIATE so concurrent plugin instances
+        // cannot double-reserve a Manager wake.
+        const ob = this.getStageObligation(roomId)
+        if (!ACTIONABLE_OBLIGATIONS.has(ob.action) || !ob.stage || !ob.manager || !ob.run) {
+          return { kind: "skip", result: { action: ob.action, queued: false, reason: ob.detail ?? "no_actionable_obligation" } }
+        }
+        const pendingDelivery = this.store.get(
+          "SELECT id FROM deliveries WHERE member_id = ? AND state IN ('queued','admitted','unknown') LIMIT 1",
+          ob.manager.id,
+        )
+        if (pendingDelivery) return { kind: "skip", result: { action: ob.action, queued: false, reason: "manager_wake_pending" } }
+        const stage = ob.stage
+        const manager = ob.manager
+        const fp = this.progressFingerprint(stage)
+        let nextCount = 1
+        if (stage.lastRelayFingerprint === fp) {
+          if (stage.noProgressCount >= STAGE_MAX_NO_PROGRESS_RELAYS) {
+            const now = this.now()
+            const decisionId = this.createStageIncident(
+              roomId,
+              ob.run.id,
+              stage.id,
+              stage.revision,
+              STAGE_NO_PROGRESS_TITLE,
+              `Manager 连续 ${STAGE_MAX_NO_PROGRESS_RELAYS} 次自动唤醒后仍无实质进展（${ob.action}）。`,
+              "自动推进无进展",
+              "阶段停住，等待人工处理",
+              [
+                { id: "retry", label: "再试一次", description: "重置无进展计数并重新唤醒 Manager", recommended: true },
+                { id: "ack", label: "先停在这里", description: "暂停自动推进，不唤醒任何人" },
+              ],
+              "retry",
+              now,
+            )
+            return { kind: "skip", result: { action: ob.action, queued: false, reason: "no_progress_incident", decisionId: decisionId ?? undefined } }
+          }
+          nextCount = stage.noProgressCount + 1
+        }
+        const now = this.now()
+        const text = this.stageRelayPrompt(ob, trigger)
+        const chainId = this.id("chain")
+        const reserved = this.reserveWake(roomId, manager, chainId, 0, null)
+        if (!reserved.ok) throw new RelayRollback(reserved.reason)
+        const claimed = this.store.run(
+          `UPDATE stages SET last_relay_fingerprint = ?, no_progress_count = ?, updated_at = ?
+           WHERE id = ? AND COALESCE(last_relay_fingerprint, '') = ? AND no_progress_count = ?`,
+          fp,
+          nextCount,
+          now,
+          stage.id,
+          stage.lastRelayFingerprint ?? "",
+          stage.noProgressCount,
+        ).changes
+        if (claimed !== 1) throw new RelayRollback("stage_state_changed")
+        const messageId = this.id("msg")
+        this.store.run(
+          `INSERT INTO messages (id, room_id, sender_kind, sender_member_id, kind, text, targets, expects_reply, chain_id, parent_message_id, depth, artifact_refs, created_at)
+           VALUES (?, ?, 'system', NULL, 'mention', ?, ?, 'yes', ?, NULL, 0, '[]', ?)`,
+          messageId,
+          roomId,
+          text,
+          JSON.stringify([manager.id]),
+          chainId,
+          now,
+        )
+        this.store.run("UPDATE deliveries SET message_id = ?, stage_id = ?, stage_revision = ? WHERE id = ?", messageId, stage.id, stage.revision, reserved.deliveryId)
+        this.audit(roomId, "system", "stage.relay", {
+          stageId: stage.id,
+          action: ob.action,
+          trigger,
+          fingerprint: fp,
+          noProgressCount: nextCount,
+        })
+        return {
+          kind: "claim",
+          claim: {
+            action: ob.action,
+            stageId: stage.id,
+            stageRevision: stage.revision,
+            runId: ob.run.id,
+            previousFingerprint: stage.lastRelayFingerprint,
+            previousCount: stage.noProgressCount,
+            fingerprint: fp,
+            count: nextCount,
+            deliveryId: reserved.deliveryId,
+            chainId,
+            messageId,
+            text,
+            manager,
+          },
+        }
+      })
+    } catch (error) {
+      if (error instanceof RelayRollback) {
+        let action: ManagerNextAction = "NONE"
+        try {
+          action = this.getStageObligation(roomId).action
+        } catch {}
+        return { action, queued: false, reason: error.reason }
+      }
+      throw error
+    }
+    if (outcome.kind === "skip") return outcome.result
+    const claim = outcome.claim
+    // Re-validate immediately before touching the transport: the stage may have paused,
+    // been cancelled, changed revision, or its Manager may have been replaced since commit.
+    const stillValid = this.store.transaction(() => {
+      const stageRow = this.store.get("SELECT state, revision, auto_paused FROM stages WHERE id = ? AND room_id = ?", claim.stageId, roomId) as any
+      const roomRow = this.getRoomRow(roomId)
+      const runNow = this.getActiveRun(roomId)
+      const deliveryRow = this.store.get("SELECT * FROM deliveries WHERE id = ?", claim.deliveryId) as any
+      const ok =
+        !!stageRow &&
+        ["planning", "executing", "reviewing", "verifying"].includes(stageRow.state) &&
+        !stageRow.auto_paused &&
+        Number(stageRow.revision) === claim.stageRevision &&
+        roomRow.rootManagerMemberId === claim.manager.id &&
+        !!runNow &&
+        runNow.id === claim.runId &&
+        runNow.state === "running" &&
+        deliveryRow?.state === "queued"
+      if (!ok) {
+        // Still queued in this transaction: it has definitely not reached the session yet.
+        if (deliveryRow?.state === "queued") {
+          this.cancelDeliveryRows([deliveryRow], this.now())
+        }
+        this.store.run(
+          `UPDATE stages SET last_relay_fingerprint = ?, no_progress_count = ?, updated_at = ?
+           WHERE id = ? AND COALESCE(last_relay_fingerprint, '') = ? AND no_progress_count = ?`,
+          claim.previousFingerprint,
+          claim.previousCount,
+          this.now(),
+          claim.stageId,
+          claim.fingerprint,
+          claim.count,
+        )
+      }
+      return ok
+    })
+    if (!stillValid) return { action: claim.action, queued: false, reason: "stage_changed_before_dispatch" }
+    const room = this.getRoomRow(roomId)
+    const rendered =
+      `[Room "${room.name}" | system -> @${claim.manager.name}]\n${claim.text}\n` +
+      `expects_reply: yes. Reply with the room tools (room_send / room_task_report); do not send acknowledgements.`
+    // Dispatch AFTER the claim transaction commits: never await synthetic while holding SQLite locks.
+    const delivery = await this.dispatch(claim.deliveryId, {
+      roomId,
+      member: claim.manager,
+      text: rendered,
+      description: `[rooms] mention in ${roomId}`,
+      metadata: {
+        source: "opencode-rooms",
+        roomId,
+        messageId: claim.messageId,
+        senderMemberId: null,
+        chainId: claim.chainId,
+        stageId: claim.stageId,
+        stageRevision: claim.stageRevision,
+        runId: claim.runId,
+        managerMemberId: claim.manager.id,
+        relayAction: claim.action,
+      },
+      delivery: "queue",
+    })
+    if (delivery.state === "admitted" || delivery.state === "unknown") {
+      return { action: claim.action, queued: true }
+    }
+    // Explicit dispatch failure already refunded budget; roll back relay counters if unchanged.
+    if (!this.disposed) {
+      try {
+        this.store.run(
+          `UPDATE stages SET last_relay_fingerprint = ?, no_progress_count = ?, updated_at = ?
+           WHERE id = ? AND COALESCE(last_relay_fingerprint, '') = ? AND no_progress_count = ?`,
+          claim.previousFingerprint,
+          claim.previousCount,
+          this.now(),
+          claim.stageId,
+          claim.fingerprint,
+          claim.count,
+        )
+      } catch {}
+    }
+    return { action: claim.action, queued: false, reason: "delivery_failed" }
+  }
+
+  private reconcileChains = new Map<ID, Promise<unknown>>()
+
+  /** Serialize stage reconciliation per room; coalesces bursts. */
+  scheduleReconcile(roomId: ID, trigger: string): Promise<{ action: ManagerNextAction; queued: boolean; reason?: string; decisionId?: ID }> {
+    const prev = this.reconcileChains.get(roomId) ?? Promise.resolve()
+    const run = () => this.relayStageManager(roomId, trigger)
+    const next = prev.then(run, run)
+    const settle = next.then(
+      () => undefined,
+      () => undefined,
+    )
+    this.reconcileChains.set(roomId, settle)
+    void settle.then(() => {
+      if (this.reconcileChains.get(roomId) === settle) this.reconcileChains.delete(roomId)
+    })
+    return next
+  }
+
+  async relayStageForSession(sessionID: string): Promise<void> {
+    const memberships = this.findMembersBySession(sessionID)
+    for (const member of memberships) {
+      const room = this.getRoomRow(member.roomId)
+      if (room.mode !== "managed" || room.rootManagerMemberId !== member.id || member.role !== "manager") continue
+      await this.scheduleReconcile(member.roomId, "manager_idle")
+    }
+  }
+
+  async resumeStage(
+    roomId: ID,
+    actor = "human",
+  ): Promise<{ stage: Stage; relayed: boolean; action?: ManagerNextAction; reason?: string }> {
+    this.requireWritableRoom(roomId)
+    const stage = this.getActiveStage(roomId)
+    if (!stage) throw new RoomError("stage_not_found", "No active stage")
+    this.store.run(
+      "UPDATE stages SET auto_paused = 0, no_progress_count = 0, last_relay_fingerprint = NULL, updated_at = ? WHERE id = ?",
+      this.now(),
+      stage.id,
+    )
+    this.audit(roomId, actor, "stage.resume", { stageId: stage.id })
+    const res = await this.scheduleReconcile(roomId, "human_resume")
+    return { stage: this.getStage(stage.id), relayed: res.queued, action: res.action, reason: res.reason }
+  }
+
+  private bumpStageProgress(stageId: ID, now: number, opts: { resetRelay?: boolean; state?: StageState } = {}): void {
+    const sets = ["revision = revision + 1", "updated_at = ?"]
+    const params: unknown[] = [now]
+    if (opts.state) {
+      sets.push("state = ?")
+      params.push(opts.state)
+    }
+    if (opts.resetRelay) {
+      sets.push("auto_paused = 0", "no_progress_count = 0", "last_relay_fingerprint = NULL")
+    }
+    params.push(stageId)
+    this.store.run(`UPDATE stages SET ${sets.join(", ")} WHERE id = ?`, ...params)
   }
 
   // ---------- decisions ----------
@@ -1725,6 +2697,15 @@ export class RoomService {
     } else if (input.kind === "new_instruction") {
       if (!input.instruction?.trim()) throw new RoomError("instruction_required", "instruction is required for new_instruction")
     }
+    let stageAcceptanceAction: "accept" | "rework" | null = null
+    if (decision.category === "stage_acceptance") {
+      const stage = decision.stageId ? this.stageRecord(decision.stageId) : undefined
+      if (!stage || stage.state !== "awaiting_acceptance" || decision.stageRevision == null || stage.revision !== decision.stageRevision) {
+        this.store.run("UPDATE decisions SET state = 'cancelled', resolved_at = ? WHERE id = ? AND state = 'pending'", this.now(), decision.id)
+        throw new RoomError("stage_stale", "Stage changed after this acceptance request was created")
+      }
+      stageAcceptanceAction = selected === "accept" && input.kind !== "reject" ? "accept" : "rework"
+    }
     const resolutionId = this.id("res")
     const now = this.now()
     const nextState = input.kind === "reject" ? "rejected" : "approved"
@@ -1768,6 +2749,74 @@ export class RoomService {
           )
         }
       }
+      if (decision.category === "stage_acceptance" && stageAcceptanceAction && decision.stageId) {
+        const stage = this.getStage(decision.stageId)
+        if (stage.state !== "awaiting_acceptance" || decision.stageRevision == null || stage.revision !== decision.stageRevision) {
+          throw new RoomError("stage_stale", "Stage changed after this acceptance request was created")
+        }
+        if (stageAcceptanceAction === "accept") {
+          this.cancelRoomAutoDeliveries(decision.roomId, now)
+          this.store.run(
+            "UPDATE stages SET state = 'accepted', accepted_at = ?, revision = revision + 1, updated_at = ? WHERE id = ?",
+            now,
+            now,
+            stage.id,
+          )
+          this.store.run(
+            "UPDATE runs SET state = 'completed', updated_at = ? WHERE id = ? AND state NOT IN ('cancelled','completed')",
+            now,
+            decision.runId,
+          )
+          this.audit(decision.roomId, input.resolvedBy ?? "human", "stage.accepted", { stageId: stage.id, decisionId: decision.id })
+        } else {
+          const nextIteration = stage.iteration + 1
+          const nextMax = Math.max(stage.maxIterations, nextIteration)
+          this.store.run(
+            `UPDATE stages SET state = 'executing', iteration = ?, max_iterations = ?, revision = revision + 1,
+               auto_paused = 0, no_progress_count = 0, last_relay_fingerprint = NULL, updated_at = ? WHERE id = ?`,
+            nextIteration,
+            nextMax,
+            now,
+            stage.id,
+          )
+          this.audit(decision.roomId, input.resolvedBy ?? "human", "stage.rework", {
+            stageId: stage.id,
+            decisionId: decision.id,
+            iteration: nextIteration,
+            maxIterations: nextMax,
+          })
+        }
+      }
+      if (decision.category === "incident" && decision.stageId) {
+        if (decision.title === STAGE_NO_PROGRESS_TITLE) {
+          if (selected === "ack" || nextState === "rejected") {
+            this.store.run("UPDATE stages SET auto_paused = 1, updated_at = ? WHERE id = ?", now, decision.stageId)
+          } else if (selected === "retry") {
+            this.store.run(
+              "UPDATE stages SET auto_paused = 0, no_progress_count = 0, last_relay_fingerprint = NULL, updated_at = ? WHERE id = ?",
+              now,
+              decision.stageId,
+            )
+          }
+        } else if (decision.title === STAGE_ITERATION_LIMIT_TITLE) {
+          if (selected === "ack" || nextState === "rejected") {
+            this.store.run("UPDATE stages SET auto_paused = 1, updated_at = ? WHERE id = ?", now, decision.stageId)
+          } else if (selected === "continue") {
+            const stage = this.stageRecord(decision.stageId)
+            if (stage) {
+              const nextMax = Math.max(stage.maxIterations + 1, stage.iteration)
+              this.store.run(
+                `UPDATE stages SET auto_paused = 0, max_iterations = ?, revision = revision + 1,
+                   no_progress_count = 0, last_relay_fingerprint = NULL, updated_at = ? WHERE id = ?`,
+                nextMax,
+                now,
+                stage.id,
+              )
+              this.audit(decision.roomId, input.resolvedBy ?? "human", "stage.iterationExtra", { stageId: stage.id, maxIterations: nextMax })
+            }
+          }
+        }
+      }
       const newTaskState: TaskState | null = nextState === "rejected" ? "cancelled" : "assigned"
       for (const tid of decision.taskIds) {
         const t = this.getTaskRow(tid)
@@ -1799,7 +2848,7 @@ export class RoomService {
       }
     })
     const chosen = decision.options.find((o) => o.id === selected)
-    if (decision.category === "incident" && selected === "ack") {
+    if (decision.category === "stage_acceptance" && stageAcceptanceAction === "accept") {
       return {
         decision: this.getDecisionRow(decision.id),
         resolution: this.mapResolution(this.store.get("SELECT * FROM resolutions WHERE id = ?", resolutionId)),
@@ -1807,6 +2856,23 @@ export class RoomService {
         deliveries: { queued: 0, skipped: [] },
       }
     }
+    const noWakeStageIncident =
+      decision.category === "incident" &&
+      (selected === "ack" ||
+        (!!decision.stageId &&
+          nextState === "rejected" &&
+          (decision.title === STAGE_NO_PROGRESS_TITLE || decision.title === STAGE_ITERATION_LIMIT_TITLE)))
+    if (noWakeStageIncident) {
+      return {
+        decision: this.getDecisionRow(decision.id),
+        resolution: this.mapResolution(this.store.get("SELECT * FROM resolutions WHERE id = ?", resolutionId)),
+        duplicate: false,
+        deliveries: { queued: 0, skipped: [] },
+      }
+    }
+    const stageNote = decision.stageId
+      ? `\nStage duty (${decision.stageId}): continue the stage now — assign/review tasks or call room_stage_check with per-criterion evidence; use room_decision_request if the human must choose.`
+      : ""
     const incidentNote =
       decision.category === "incident" && decision.taskIds.length > 0
         ? `\nStalled task alert: task(s) ${decision.taskIds.join(", ")} had no Manager action. Take over now: reply to the worker, review the task with room_task_review, or raise room_decision_request if the human must choose. Do not just acknowledge.`
@@ -1816,7 +2882,8 @@ export class RoomService {
       (selected ? `Selected: ${selected}${chosen ? ` (${chosen.label})` : ""}\n` : "") +
       (input.instruction ? `Instruction: ${input.instruction}\n` : "") +
       `State: ${nextState}. Continue coordinating within the existing scope and budget.` +
-      incidentNote
+      incidentNote +
+      stageNote
     // Human decision wakes the current Manager (if the submitter was replaced) as a human-initiated chain.
     let manager = this.getMemberRow(decision.submittedByManagerId)
     const roomNow = this.getRoomRow(decision.roomId)
@@ -1861,6 +2928,7 @@ export class RoomService {
       deliveries.queued += wmsg.deliveries.queued
       deliveries.skipped.push(...wmsg.deliveries.skipped)
     }
+    void this.scheduleReconcile(decision.roomId, "decision_resolved").catch(() => {})
     return {
       decision: this.getDecisionRow(decision.id),
       resolution: this.mapResolution(this.store.get("SELECT * FROM resolutions WHERE id = ?", resolutionId)),
@@ -1874,6 +2942,9 @@ export class RoomService {
   async publishArtifact(input: { roomId: ID; publisherMemberId: ID; name: string; mimeType?: string; content: string | Uint8Array; description?: string }): Promise<{ artifact: Artifact; message: RoomMessage }> {
     this.requireWritableRoom(input.roomId)
     this.requireActiveMember(input.roomId, input.publisherMemberId)
+    if (this.getActiveStage(input.roomId)?.state === "awaiting_acceptance") {
+      throw new RoomError("stage_awaiting_acceptance", "Stage is awaiting human acceptance; artifact changes are frozen")
+    }
     if (!input.name?.trim()) throw new RoomError("invalid_artifact", "Artifact name is required")
     const bytes = typeof input.content === "string" ? Buffer.from(input.content, "utf8") : Buffer.from(input.content)
     if (bytes.length > 16 * 1024 * 1024) throw new RoomError("artifact_too_large", "Artifacts are limited to 16 MiB in v0.1")
@@ -1952,6 +3023,7 @@ export class RoomService {
   getRoomState(roomId: ID): Record<string, unknown> {
     const room = this.getRoomRow(roomId)
     const run = this.getActiveRun(roomId) ?? null
+    const stage = this.getActiveStage(roomId) ?? null
     return {
       room,
       members: this.listMembers(roomId),
@@ -1960,6 +3032,9 @@ export class RoomService {
       tasks: this.listTasks(roomId, run?.id),
       decisions: this.listDecisions({ roomId }),
       deliveries: this.listDeliveries(roomId).slice(0, 100),
+      stage,
+      stageChecks: stage ? this.listStageChecks(stage.id) : [],
+      stages: this.listStages(roomId).slice(0, 10),
     }
   }
 

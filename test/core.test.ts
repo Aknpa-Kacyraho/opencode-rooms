@@ -34,6 +34,22 @@ async function managedRoom(service: RoomService) {
   return { room, manager, workerA, workerB, run }
 }
 
+async function stagedRoom(
+  t: Awaited<ReturnType<typeof setup>>,
+  criteria: Array<{ id?: string; description: string; required?: boolean }> = [{ id: "c1", description: "playable demo", required: true }],
+  maxIterations = 5,
+) {
+  const base = await managedRoom(t.service)
+  const planned = await t.service.stagePlan({
+    roomId: base.room.id,
+    managerMemberId: base.manager.id,
+    goal: "complete phase 1 demo",
+    criteria,
+    maxIterations,
+  })
+  return { ...base, stage: planned.stage }
+}
+
 test("flat room: only targeted members are woken; agent cannot @all", async () => {
   const t = await setup()
   try {
@@ -883,6 +899,658 @@ test("removing the last Manager returns the room to flat mode and cancels open t
       () => t.service.assignTask({ roomId: room.id, managerMemberId: workerA.id, workerMemberId: workerA.id, objective: "no" }),
       /forbidden/,
     )
+  } finally {
+    t.cleanup()
+  }
+})
+
+test("stage workflow: plan -> tasks -> review -> verify -> pass submits an acceptance decision", async () => {
+  const t = await setup()
+  try {
+    const { room, manager, workerA, stage } = await stagedRoom(t, [
+      { id: "c1", description: "playable demo boots", required: true },
+      { id: "c2", description: "extra docs", required: false },
+    ])
+    assert.equal(stage.state, "executing")
+    assert.equal(stage.iteration, 1)
+    assert.equal(t.service.getActiveRun(room.id)!.stageId, stage.id)
+    assert.equal(t.service.getStageObligation(room.id).action, "PLAN_NEXT_ITERATION")
+
+    const assigned = await t.service.assignTask({
+      roomId: room.id,
+      managerMemberId: manager.id,
+      workerMemberId: workerA.id,
+      objective: "build demo",
+      completionMode: "notify_manager",
+    })
+    assert.equal(assigned.task.stageId, stage.id)
+    assert.equal(assigned.task.iteration, 1)
+    assert.equal(t.service.getStageObligation(room.id).action, "WAIT_WORKERS")
+
+    const report = await t.service.reportTask({
+      taskId: assigned.task.id,
+      workerMemberId: workerA.id,
+      type: "completed",
+      text: "built and tested",
+    })
+    assert.equal(report.task.state, "review")
+    assert.equal(t.service.getStageObligation(room.id).action, "REVIEW_TASKS")
+    await t.service.scheduleReconcile(room.id, "test_flush")
+
+    const reviewed = await t.service.reviewTask({ taskId: assigned.task.id, managerMemberId: manager.id, decision: "approve" })
+    assert.equal(reviewed.task.state, "done")
+    assert.equal(t.service.getActiveStage(room.id)!.state, "verifying")
+    assert.equal(t.service.getStageObligation(room.id).action, "VERIFY_STAGE")
+
+    const art = await t.service.publishArtifact({
+      roomId: room.id,
+      publisherMemberId: manager.id,
+      name: "phase1.md",
+      mimeType: "text/markdown",
+      content: "evidence",
+    })
+    const check = await t.service.stageCheck({
+      roomId: room.id,
+      managerMemberId: manager.id,
+      stageRevision: t.service.getActiveStage(room.id)!.revision,
+      verdict: "pass",
+      criteriaResults: [
+        {
+          criterionId: "c1",
+          result: "pass",
+          evidenceRefs: [assigned.task.id, art.artifact.id],
+          explanation: "demo built and verified",
+        },
+      ],
+      integrationSummary: "merged and tested against shared workspace",
+      testedRevision: "v1",
+    })
+    assert.equal(check.check.verdict, "pass")
+    assert.equal(check.stage.state, "awaiting_acceptance")
+    assert.ok(check.decision)
+    assert.equal(check.decision!.category, "stage_acceptance")
+    assert.equal(check.decision!.blockingScope, "room")
+    assert.equal(check.decision!.recommendedOptionId, "accept")
+    assert.equal(check.decision!.stageId, stage.id)
+    assert.equal(t.service.getActiveRun(room.id)!.state, "waiting_decision")
+    assert.equal(t.service.getStageObligation(room.id).action, "WAIT_HUMAN")
+
+    const before = t.adapter.delivered.length
+    const resolved = await t.service.resolveDecision({ decisionId: check.decision!.id, kind: "continue", idempotencyKey: "accept-1" })
+    assert.equal(resolved.decision.state, "approved")
+    assert.equal(resolved.deliveries.queued, 0)
+    assert.equal(t.adapter.delivered.length, before)
+    const accepted = t.service.getStage(stage.id)
+    assert.equal(accepted.state, "accepted")
+    assert.ok(accepted.acceptedAt !== null)
+    assert.equal(t.service.getActiveRun(room.id), undefined)
+    assert.equal(t.service.getStageObligation(room.id).action, "NONE")
+  } finally {
+    t.cleanup()
+  }
+})
+
+test("stage_check validation: evidence, open tasks, pending decisions, frozen acceptance and stale resolution", async () => {
+  const t = await setup()
+  try {
+    const { room, manager, workerA, stage } = await stagedRoom(t, [
+      { id: "c1", description: "playable demo boots", required: true },
+      { id: "c2", description: "extra docs", required: false },
+    ])
+    await assert.rejects(
+      () => t.service.stageCheck({ roomId: room.id, managerMemberId: manager.id, stageRevision: t.service.getActiveStage(room.id)!.revision, verdict: "pass", criteriaResults: [], integrationSummary: "x" }),
+      /required_criteria_not_passed/,
+    )
+    await assert.rejects(
+      () =>
+        t.service.stageCheck({
+          roomId: room.id,
+          managerMemberId: manager.id,
+          verdict: "fail",
+          criteriaResults: [{ criterionId: "c1", result: "fail", explanation: "x" }],
+          integrationSummary: "x",
+          remainingIssues: ["x"],
+        }),
+      /stage_revision_required/,
+    )
+    await assert.rejects(
+      () =>
+        t.service.stageCheck({
+          roomId: room.id,
+          managerMemberId: manager.id,
+          stageRevision: t.service.getActiveStage(room.id)!.revision,
+          verdict: "pass",
+          criteriaResults: [{ criterionId: "c1", result: "pass", evidenceRefs: ["missing_ref"], explanation: "ok" }],
+          integrationSummary: "x",
+        }),
+      /invalid_evidence_ref/,
+    )
+    const art = await t.service.publishArtifact({
+      roomId: room.id,
+      publisherMemberId: manager.id,
+      name: "proof.txt",
+      content: "ok",
+    })
+    await assert.rejects(
+      () =>
+        t.service.stageCheck({
+          roomId: room.id,
+          managerMemberId: manager.id,
+          stageRevision: t.service.getActiveStage(room.id)!.revision,
+          verdict: "pass",
+          criteriaResults: [{ criterionId: "c1", result: "pass", evidenceRefs: [art.artifact.id], explanation: "" }],
+          integrationSummary: "x",
+        }),
+      /criterion_evidence_required/,
+    )
+    const task = await t.service.assignTask({ roomId: room.id, managerMemberId: manager.id, workerMemberId: workerA.id, objective: "build" })
+    await t.service.reportTask({ taskId: task.task.id, workerMemberId: workerA.id, type: "completed", text: "done" })
+    const validPass = () =>
+      t.service.stageCheck({
+        roomId: room.id,
+        managerMemberId: manager.id,
+        stageRevision: t.service.getActiveStage(room.id)!.revision,
+        verdict: "pass",
+        criteriaResults: [{ criterionId: "c1", result: "pass", evidenceRefs: [art.artifact.id, task.task.id], explanation: "verified" }],
+        integrationSummary: "all good",
+      })
+    await assert.rejects(validPass, /stage_tasks_open/)
+    await t.service.reviewTask({ taskId: task.task.id, managerMemberId: manager.id, decision: "approve" })
+
+    const pending = await t.service.requestDecision({
+      roomId: room.id,
+      managerMemberId: manager.id,
+      category: "direction",
+      title: "choose",
+      summary: "s",
+      reasonForEscalation: "r",
+      options: [{ id: "a", label: "A", description: "a" }],
+    })
+    await assert.rejects(validPass, /pending_decisions/)
+    await t.service.resolveDecision({ decisionId: pending.id, kind: "select_option", selectedOptionId: "a", idempotencyKey: "ans" })
+
+    const ok = await validPass()
+    assert.equal(ok.stage.state, "awaiting_acceptance")
+    assert.equal(ok.check.iteration, 1)
+    assert.equal(ok.check.stageRevision, ok.stage.revision)
+
+    // Frozen while awaiting acceptance.
+    await assert.rejects(
+      () => t.service.assignTask({ roomId: room.id, managerMemberId: manager.id, workerMemberId: workerA.id, objective: "late" }),
+      /stage_awaiting_acceptance/,
+    )
+    await assert.rejects(
+      () => t.service.stagePlan({ roomId: room.id, managerMemberId: manager.id, criteria: [{ description: "changed" }] }),
+      /stage_active/,
+    )
+    await assert.rejects(
+      () => t.service.publishArtifact({ roomId: room.id, publisherMemberId: manager.id, name: "late.txt", content: "late" }),
+      /stage_awaiting_acceptance/,
+    )
+    await assert.rejects(
+      () =>
+        t.service.stageCheck({
+          roomId: room.id,
+          managerMemberId: manager.id,
+          stageRevision: t.service.getActiveStage(room.id)!.revision,
+          verdict: "fail",
+          criteriaResults: [{ criterionId: "c1", result: "fail", explanation: "late" }],
+          integrationSummary: "late check",
+          remainingIssues: ["late"],
+        }),
+      /stage_awaiting_acceptance/,
+    )
+    // A stale acceptance decision is cancelled instead of accepting changed state.
+    t.store.run("UPDATE stages SET revision = revision + 1 WHERE id = ?", stage.id)
+    await assert.rejects(
+      () => t.service.resolveDecision({ decisionId: ok.decision!.id, kind: "continue", idempotencyKey: "stale" }),
+      /stage_stale/,
+    )
+    assert.equal(t.service.getDecision(ok.decision!.id).state, "cancelled")
+  } finally {
+    t.cleanup()
+  }
+})
+
+test("stage_check fail advances iterations; cap creates an incident; ack pauses and resume relays", async () => {
+  const t = await setup()
+  try {
+    const { room, manager, workerA, stage } = await stagedRoom(t, [{ id: "c1", description: "boots", required: true }], 2)
+    const failed1 = await t.service.stageCheck({
+      roomId: room.id,
+      managerMemberId: manager.id,
+      stageRevision: t.service.getActiveStage(room.id)!.revision,
+      verdict: "fail",
+      criteriaResults: [{ criterionId: "c1", result: "fail", explanation: "crashes" }],
+      integrationSummary: "integration failed",
+      remainingIssues: ["crashes on boot"],
+    })
+    assert.equal(failed1.stage.iteration, 2)
+    assert.equal(failed1.stage.state, "executing")
+    assert.equal(failed1.decision, null)
+    assert.equal(t.service.getStageObligation(room.id).action, "PLAN_NEXT_ITERATION")
+
+    // blocked does not consume an iteration and asks the Manager to resolve blockers
+    const blocked = await t.service.stageCheck({
+      roomId: room.id,
+      managerMemberId: manager.id,
+      stageRevision: t.service.getActiveStage(room.id)!.revision,
+      verdict: "blocked",
+      criteriaResults: [{ criterionId: "c1", result: "unverified", explanation: "missing build" }],
+      integrationSummary: "blocked on build",
+      remainingIssues: ["need a fresh build"],
+    })
+    assert.equal(blocked.stage.iteration, 2)
+    assert.equal(blocked.stage.revision, failed1.stage.revision)
+    assert.equal(t.service.getStageObligation(room.id).action, "HANDLE_BLOCKERS")
+
+    const failed2 = await t.service.stageCheck({
+      roomId: room.id,
+      managerMemberId: manager.id,
+      stageRevision: t.service.getActiveStage(room.id)!.revision,
+      verdict: "fail",
+      criteriaResults: [{ criterionId: "c1", result: "fail", explanation: "still crashes" }],
+      integrationSummary: "failed again",
+      remainingIssues: ["still crashes"],
+    })
+    assert.equal(failed2.stage.iteration, 3)
+    assert.equal(failed2.stage.maxIterations, 2)
+    assert.ok(failed2.decision)
+    assert.equal(failed2.decision!.title, "阶段迭代达到上限")
+    assert.equal(failed2.decision!.recommendedOptionId, "continue")
+    assert.equal(t.service.getStageObligation(room.id).action, "WAIT_HUMAN")
+
+    // continue must explicitly increase the iteration quota
+    const continued = await t.service.resolveDecision({ decisionId: failed2.decision!.id, kind: "continue", idempotencyKey: "iter-cont" })
+    assert.equal(continued.decision.state, "approved")
+    const afterContinue = t.service.getStage(stage.id)
+    assert.equal(afterContinue.maxIterations, 3)
+    assert.equal(afterContinue.iteration, 3)
+    assert.equal(afterContinue.autoPaused, false)
+
+    // fail again at the new cap -> incident; ack pauses auto progression
+    const failed3 = await t.service.stageCheck({
+      roomId: room.id,
+      managerMemberId: manager.id,
+      stageRevision: t.service.getActiveStage(room.id)!.revision,
+      verdict: "fail",
+      criteriaResults: [{ criterionId: "c1", result: "fail", explanation: "third fail" }],
+      integrationSummary: "failed third",
+      remainingIssues: ["third failure"],
+    })
+    assert.ok(failed3.decision)
+    const acked = await t.service.resolveDecision({ decisionId: failed3.decision!.id, kind: "select_option", selectedOptionId: "ack", idempotencyKey: "iter-ack" })
+    assert.equal(acked.deliveries.queued, 0)
+    assert.equal(t.service.getStage(stage.id).autoPaused, true)
+    assert.equal(t.service.getStageObligation(room.id).action, "NONE")
+
+    // human resume clears autoPaused and relays the next obligation
+    await assert.rejects(
+      () => t.service.assignTask({ roomId: room.id, managerMemberId: manager.id, workerMemberId: workerA.id, objective: "while paused" }),
+      /stage_auto_paused/,
+    )
+    t.store.run(
+      "UPDATE deliveries SET state = 'delivered', updated_at = ? WHERE member_id = ? AND state IN ('queued','admitted','unknown')",
+      6000,
+      manager.id,
+    )
+    const resumed = await t.service.resumeStage(room.id)
+    assert.equal(resumed.stage.autoPaused, false)
+    assert.equal(resumed.relayed, true)
+    assert.equal(resumed.action, "PLAN_NEXT_ITERATION")
+    assert.equal(t.adapter.delivered.at(-1)!.member.id, manager.id)
+  } finally {
+    t.cleanup()
+  }
+})
+
+test("stage relay consumes budget, blocks duplicate wakes, and stops after two no-progress relays", async () => {
+  const t = await setup()
+  try {
+    const { room, manager, stage } = await stagedRoom(t)
+    const runBefore = t.service.getActiveRun(room.id)!
+    assert.equal(t.service.getStageObligation(room.id).action, "PLAN_NEXT_ITERATION")
+
+    const first = await t.service.scheduleReconcile(room.id, "manager_idle")
+    assert.equal(first.action, "PLAN_NEXT_ITERATION")
+    assert.equal(first.queued, true)
+    assert.equal(t.adapter.delivered.at(-1)!.member.id, manager.id)
+    assert.equal(t.service.getActiveRun(room.id)!.usedWakes, runBefore.usedWakes + 1)
+    let s = t.service.getStage(stage.id)
+    assert.equal(s.noProgressCount, 1)
+    assert.ok(s.lastRelayFingerprint)
+
+    // Pending Manager wake blocks a duplicate relay without consuming budget.
+    const duplicate = await t.service.scheduleReconcile(room.id, "manager_idle")
+    assert.equal(duplicate.queued, false)
+    assert.equal(duplicate.reason, "manager_wake_pending")
+    assert.equal(t.service.getActiveRun(room.id)!.usedWakes, runBefore.usedWakes + 1)
+
+    // Delivered but still no progress -> second relay.
+    t.store.run(
+      "UPDATE deliveries SET state = 'delivered', updated_at = ? WHERE member_id = ? AND state IN ('queued','admitted','unknown')",
+      5000,
+      manager.id,
+    )
+    const second = await t.service.scheduleReconcile(room.id, "manager_idle")
+    assert.equal(second.queued, true)
+    assert.equal(t.service.getStage(stage.id).noProgressCount, 2)
+    assert.equal(t.service.getActiveRun(room.id)!.usedWakes, runBefore.usedWakes + 2)
+
+    // Third pass with same fingerprint stops and creates one incident.
+    t.store.run(
+      "UPDATE deliveries SET state = 'delivered', updated_at = ? WHERE member_id = ? AND state IN ('queued','admitted','unknown')",
+      5001,
+      manager.id,
+    )
+    const beforeDelivered = t.adapter.delivered.length
+    const third = await t.service.scheduleReconcile(room.id, "manager_idle")
+    assert.equal(third.queued, false)
+    assert.equal(third.reason, "no_progress_incident")
+    assert.ok(third.decisionId)
+    assert.equal(t.adapter.delivered.length, beforeDelivered)
+    const incident = t.service.getDecision(third.decisionId!)
+    assert.equal(incident.title, "Manager 连续无进展")
+    assert.equal(incident.recommendedOptionId, "retry")
+    assert.equal(t.service.getStageObligation(room.id).action, "WAIT_HUMAN")
+
+    const retry = await t.service.resolveDecision({ decisionId: incident.id, kind: "continue", idempotencyKey: "retry-1" })
+    assert.equal(retry.decision.state, "approved")
+    assert.equal(retry.deliveries.queued, 1)
+    s = t.service.getStage(stage.id)
+    assert.equal(s.noProgressCount, 0)
+    assert.equal(s.lastRelayFingerprint, null)
+    assert.equal(s.autoPaused, false)
+  } finally {
+    t.cleanup()
+  }
+})
+
+test("zero-task or all-cancelled stage can still pass with evidence; cancelled work is not auto-verified", async () => {
+  const t = await setup()
+  try {
+    const a = await stagedRoom(t)
+    assert.equal(t.service.getStageObligation(a.room.id).action, "PLAN_NEXT_ITERATION")
+    const artA = await t.service.publishArtifact({
+      roomId: a.room.id,
+      publisherMemberId: a.manager.id,
+      name: "demo.md",
+      content: "demo",
+    })
+    const checkA = await t.service.stageCheck({
+      roomId: a.room.id,
+      managerMemberId: a.manager.id,
+      stageRevision: t.service.getActiveStage(a.room.id)!.revision,
+      verdict: "pass",
+      criteriaResults: [{ criterionId: "c1", result: "pass", evidenceRefs: [artA.artifact.id], explanation: "Manager self-verified" }],
+      integrationSummary: "zero-task pass",
+    })
+    assert.equal(checkA.stage.state, "awaiting_acceptance")
+
+    const b = await stagedRoom(t)
+    const task = await t.service.assignTask({ roomId: b.room.id, managerMemberId: b.manager.id, workerMemberId: b.workerA.id, objective: "cancel me" })
+    await t.service.reviewTask({ taskId: task.task.id, managerMemberId: b.manager.id, decision: "cancel" })
+    assert.equal(t.service.getTask(task.task.id).state, "cancelled")
+    assert.equal(t.service.getStageObligation(b.room.id).action, "PLAN_NEXT_ITERATION")
+    const artB = await t.service.publishArtifact({
+      roomId: b.room.id,
+      publisherMemberId: b.manager.id,
+      name: "proof.txt",
+      content: "proof",
+    })
+    const checkB = await t.service.stageCheck({
+      roomId: b.room.id,
+      managerMemberId: b.manager.id,
+      stageRevision: t.service.getActiveStage(b.room.id)!.revision,
+      verdict: "pass",
+      criteriaResults: [{ criterionId: "c1", result: "pass", evidenceRefs: [artB.artifact.id, task.task.id], explanation: "verified separately" }],
+      integrationSummary: "all tasks cancelled; verified manually",
+    })
+    assert.equal(checkB.stage.state, "awaiting_acceptance")
+  } finally {
+    t.cleanup()
+  }
+})
+
+test("human startStage creates a planning stage; rework returns to executing and wakes the Manager", async () => {
+  const t = await setup()
+  try {
+    const { room, manager, workerA } = await managedRoom(t.service)
+    const started = await t.service.startStage({ roomId: room.id, goal: "phase 1", maxIterations: 3 })
+    assert.equal(started.stage.state, "planning")
+    assert.equal(started.stage.criteria.length, 0)
+    assert.equal(t.adapter.delivered.at(-1)!.member.id, manager.id)
+    t.store.run(
+      "UPDATE deliveries SET state = 'delivered', updated_at = ? WHERE member_id = ? AND state IN ('queued','admitted','unknown')",
+      1000,
+      manager.id,
+    )
+    assert.equal(t.service.getStageObligation(room.id).action, "PLAN_STAGE")
+
+    const planned = await t.service.stagePlan({
+      roomId: room.id,
+      managerMemberId: manager.id,
+      criteria: [{ id: "c1", description: "playable", required: true }],
+      maxIterations: 5,
+    })
+    assert.equal(planned.stage.state, "executing")
+    assert.equal(planned.stage.iteration, 1)
+    await assert.rejects(
+      () => t.service.stagePlan({ roomId: room.id, managerMemberId: manager.id, criteria: [{ description: "other" }] }),
+      /stage_active/,
+    )
+
+    const task = await t.service.assignTask({ roomId: room.id, managerMemberId: manager.id, workerMemberId: workerA.id, objective: "build" })
+    await t.service.reportTask({ taskId: task.task.id, workerMemberId: workerA.id, type: "completed", text: "done" })
+    await t.service.reviewTask({ taskId: task.task.id, managerMemberId: manager.id, decision: "approve" })
+    const pass = await t.service.stageCheck({
+      roomId: room.id,
+      managerMemberId: manager.id,
+      stageRevision: t.service.getActiveStage(room.id)!.revision,
+      verdict: "pass",
+      criteriaResults: [{ criterionId: "c1", result: "pass", evidenceRefs: [task.task.id], explanation: "verified" }],
+      integrationSummary: "phase 1 verified",
+    })
+    assert.equal(pass.stage.state, "awaiting_acceptance")
+
+    const before = t.adapter.delivered.length
+    const rework = await t.service.resolveDecision({
+      decisionId: pass.decision!.id,
+      kind: "select_option",
+      selectedOptionId: "rework",
+      idempotencyKey: "rework-1",
+    })
+    assert.equal(rework.decision.state, "approved")
+    assert.equal(rework.deliveries.queued, 1)
+    assert.equal(t.adapter.delivered.at(-1)!.member.id, manager.id)
+    assert.ok(t.adapter.delivered.length > before)
+    const after = t.service.getStage(pass.stage.id)
+    assert.equal(after.state, "executing")
+    assert.equal(after.iteration, 2)
+    assert.equal(after.autoPaused, false)
+    assert.equal(t.service.getActiveRun(room.id)!.state, "running")
+  } finally {
+    t.cleanup()
+  }
+})
+
+test("archiving or leaving managed mode cancels the active stage", async () => {
+  const t = await setup()
+  try {
+    const a = await stagedRoom(t)
+    await t.service.setRoomMode(a.room.id, "flat")
+    assert.equal(t.service.getActiveStage(a.room.id), undefined)
+    assert.equal(t.service.getStage(a.stage.id).state, "cancelled")
+
+    const b = await stagedRoom(t)
+    await t.service.archiveRoom(b.room.id)
+    assert.equal(t.service.getStage(b.stage.id).state, "cancelled")
+    await t.service.deleteRoom(b.room.id)
+    assert.equal(t.store.get("SELECT COUNT(*) AS c FROM stages WHERE room_id = ?", b.room.id)!.c, 0)
+    assert.equal(t.store.get("SELECT COUNT(*) AS c FROM stage_checks WHERE room_id = ?", b.room.id)!.c, 0)
+  } finally {
+    t.cleanup()
+  }
+})
+
+test("stage relay: concurrent triggers wake once; failed dispatch refunds budget and does not count progress", async () => {
+  const t = await setup()
+  try {
+    const { room, manager, stage } = await stagedRoom(t)
+    const runBefore = t.service.getActiveRun(room.id)!
+    const results = await Promise.all([
+      t.service.scheduleReconcile(room.id, "manager_idle"),
+      t.service.scheduleReconcile(room.id, "task_report"),
+    ])
+    assert.equal(results.filter((r) => r.queued).length, 1)
+    assert.equal(t.service.getActiveRun(room.id)!.usedWakes, runBefore.usedWakes + 1)
+    assert.equal(t.store.get("SELECT COUNT(*) AS c FROM deliveries WHERE member_id = ?", manager.id)!.c, 1)
+    // Incident path does not duplicate while the no-progress incident is pending.
+    t.store.run(
+      "UPDATE deliveries SET state = 'delivered', updated_at = ? WHERE member_id = ? AND state IN ('queued','admitted','unknown')",
+      5100,
+      manager.id,
+    )
+    await t.service.scheduleReconcile(room.id, "manager_idle")
+    t.store.run(
+      "UPDATE deliveries SET state = 'delivered', updated_at = ? WHERE member_id = ? AND state IN ('queued','admitted','unknown')",
+      5101,
+      manager.id,
+    )
+    const blocked = await t.service.scheduleReconcile(room.id, "manager_idle")
+    assert.equal(blocked.reason, "no_progress_incident")
+    const again = await t.service.scheduleReconcile(room.id, "manager_idle")
+    assert.equal(again.queued, false)
+    assert.equal(again.action, "WAIT_HUMAN")
+    assert.equal(t.service.listDecisions({ roomId: room.id, state: "pending" }).length, 1)
+    void stage
+
+    // Transport failure: budget refunded, fingerprint/counter rolled back so a retry is one wake.
+    const b = await stagedRoom(t)
+    const runB = t.service.getActiveRun(b.room.id)!
+    t.adapter.deliver = async () => {
+      throw new Error("transport down")
+    }
+    const failed = await t.service.scheduleReconcile(b.room.id, "manager_idle")
+    assert.equal(failed.queued, false)
+    assert.equal(failed.reason, "delivery_failed")
+    assert.equal(t.service.getActiveRun(b.room.id)!.usedWakes, runB.usedWakes)
+    const stageB = t.service.getStage(b.stage.id)
+    assert.equal(stageB.lastRelayFingerprint, null)
+    assert.equal(stageB.noProgressCount, 0)
+  } finally {
+    t.cleanup()
+  }
+})
+
+test("acceptance rework at the iteration cap raises the quota explicitly; replacing Manager cancels old relays", async () => {
+  const t = await setup()
+  try {
+    const { room, manager, workerA, stage } = await stagedRoom(t, [{ id: "c1", description: "boots", required: true }], 1)
+    const task = await t.service.assignTask({ roomId: room.id, managerMemberId: manager.id, workerMemberId: workerA.id, objective: "build" })
+    await t.service.reportTask({ taskId: task.task.id, workerMemberId: workerA.id, type: "completed", text: "done" })
+    await t.service.reviewTask({ taskId: task.task.id, managerMemberId: manager.id, decision: "approve" })
+    const art = await t.service.publishArtifact({ roomId: room.id, publisherMemberId: manager.id, name: "a.txt", content: "a" })
+    const pass = await t.service.stageCheck({
+      roomId: room.id,
+      managerMemberId: manager.id,
+      stageRevision: t.service.getActiveStage(room.id)!.revision,
+      verdict: "pass",
+      criteriaResults: [{ criterionId: "c1", result: "pass", evidenceRefs: [art.artifact.id], explanation: "ok" }],
+      integrationSummary: "phase 1 verified",
+    })
+    await t.service.resolveDecision({
+      decisionId: pass.decision!.id,
+      kind: "select_option",
+      selectedOptionId: "rework",
+      idempotencyKey: "rework-cap",
+    })
+    const after = t.service.getStage(stage.id)
+    assert.equal(after.iteration, 2)
+    assert.equal(after.maxIterations, 2, "human rework at the cap must explicitly raise the quota instead of bypassing it")
+
+    // Manager replacement cancels old pending relay deliveries and hands obligations to the new Manager.
+    t.store.run(
+      "UPDATE deliveries SET state = 'delivered', updated_at = ? WHERE state IN ('queued','admitted','unknown')",
+      7000,
+    )
+    const relay = await t.service.scheduleReconcile(room.id, "manager_idle")
+    assert.equal(relay.queued, true)
+    assert.equal(t.adapter.delivered.at(-1)!.member.id, manager.id)
+    await t.service.setManager(room.id, workerA.id)
+    const oldPending = t.store.get(
+      "SELECT COUNT(*) AS c FROM deliveries WHERE member_id = ? AND state IN ('queued','admitted','unknown')",
+      manager.id,
+    )!
+    assert.equal(oldPending.c, 0)
+    await t.service.scheduleReconcile(room.id, "manager_changed")
+    const newManagerDeliveries = t.store.get(
+      "SELECT COUNT(*) AS c FROM deliveries WHERE member_id = ? AND state IN ('queued','admitted','unknown')",
+      workerA.id,
+    )!
+    assert.ok(Number(newManagerDeliveries.c) >= 1)
+    assert.equal(t.adapter.delivered.at(-1)!.member.id, workerA.id)
+  } finally {
+    t.cleanup()
+  }
+})
+
+test("two Service instances sharing one DB do not double-relay the same obligation", async () => {
+  const t = await setup()
+  const store2 = await RoomStore.open(join(t.dir, "rooms.sqlite"))
+  const adapter2 = new FakeAdapter()
+  const service2 = new RoomService(store2, adapter2, { artifactsDir: join(t.dir, "artifacts") })
+  try {
+    const { room } = await stagedRoom(t)
+    const [r1, r2] = await Promise.all([
+      t.service.scheduleReconcile(room.id, "instance_1"),
+      service2.scheduleReconcile(room.id, "instance_2"),
+    ])
+    assert.equal([r1, r2].filter((r) => r.queued).length, 1)
+    assert.equal(t.service.listDeliveries(room.id).length, 1)
+    assert.equal(t.service.getStageObligation(room.id).action, "PLAN_NEXT_ITERATION")
+    assert.equal(t.service.getActiveRun(room.id)!.usedWakes, 1)
+  } finally {
+    store2.close()
+    t.cleanup()
+  }
+})
+
+test("stage planning binds pre-existing active tasks; mixed review+blocked routes to TRIAGE_TASKS; pass blocks any unbound active task", async () => {
+  const t = await setup()
+  try {
+    const { room, manager, workerA, workerB } = await managedRoom(t.service)
+    const pre = await t.service.assignTask({ roomId: room.id, managerMemberId: manager.id, workerMemberId: workerA.id, objective: "pre-stage task" })
+    assert.equal(pre.task.stageId, null)
+    const planned = await t.service.stagePlan({
+      roomId: room.id,
+      managerMemberId: manager.id,
+      goal: "phase 1",
+      criteria: [{ id: "c1", description: "boots", required: true }],
+    })
+    assert.equal(t.service.getTask(pre.task.id).stageId, planned.stage.id)
+    const taskB = await t.service.assignTask({ roomId: room.id, managerMemberId: manager.id, workerMemberId: workerB.id, objective: "blocked work" })
+    await t.service.reportTask({ taskId: pre.task.id, workerMemberId: workerA.id, type: "completed", text: "done" })
+    await t.service.reportTask({ taskId: taskB.task.id, workerMemberId: workerB.id, type: "blocked", text: "stuck" })
+    assert.equal(t.service.getStageObligation(room.id).action, "TRIAGE_TASKS")
+
+    // Even if a task escapes stage binding, the room-wide pass check must still block.
+    t.store.run("UPDATE tasks SET stage_id = NULL WHERE id = ?", pre.task.id)
+    const art = await t.service.publishArtifact({ roomId: room.id, publisherMemberId: manager.id, name: "proof.txt", content: "proof" })
+    await assert.rejects(
+      () =>
+        t.service.stageCheck({
+          roomId: room.id,
+          managerMemberId: manager.id,
+          stageRevision: t.service.getActiveStage(room.id)!.revision,
+          verdict: "pass",
+          criteriaResults: [{ criterionId: "c1", result: "pass", evidenceRefs: [art.artifact.id], explanation: "verified" }],
+          integrationSummary: "x",
+        }),
+      /stage_tasks_open/,
+    )
+    // The unbound review task escapes the stage task list, so only the blocked stage task remains visible.
+    assert.equal(t.service.getStageObligation(room.id).action, "HANDLE_BLOCKERS")
   } finally {
     t.cleanup()
   }

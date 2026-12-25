@@ -64,6 +64,7 @@ export function categoryRequiresHuman(category: DecisionCategory): boolean {
     case "quality_tradeoff":
     case "incident":
     case "player_test":
+    case "stage_acceptance":
       return true
     case "plan_review":
     case "conflict":
@@ -82,4 +83,5 @@ export const HUMAN_DECIDABLE_CATEGORIES: DecisionCategory[] = [
   "conflict",
   "incident",
   "player_test",
+  "stage_acceptance",
 ]

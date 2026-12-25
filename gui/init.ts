@@ -383,6 +383,20 @@ export default plugin.defineWindow((ctx: Any) => {
     await refresh()
   }
 
+  async function resumeStage() {
+    if (!selectedRoomId || busy) return
+    busy = true
+    bump()
+    try {
+      const res = await rpc("resumeStage", { roomId: selectedRoomId })
+      if (res) lastError = ""
+      await refresh()
+    } finally {
+      busy = false
+      bump()
+    }
+  }
+
   async function exitManagedMode() {
     if (!selectedRoomId || busy) return
     busy = true
@@ -1241,11 +1255,87 @@ export default plugin.defineWindow((ctx: Any) => {
     const nameOf = (id: string) => members.find((m: Any) => m.id === id)?.name ?? id?.slice?.(0, 10) ?? "system"
     const pending = decisions.filter((d: Any) => d.state === "pending")
     const resolved = decisions.filter((d: Any) => d.state !== "pending")
+    const stage = state?.stage
+    const lastCheck = (state?.stageChecks ?? [])[0] ?? null
+    const stageLabel = (s: string) =>
+      s === "planning" ? "阶段规划中"
+        : s === "executing" ? "阶段执行中"
+          : s === "reviewing" ? "阶段审核中"
+            : s === "verifying" ? "阶段检查中"
+              : s === "awaiting_acceptance" ? "阶段待验收"
+                : s === "accepted" ? "阶段已验收"
+                  : s === "cancelled" ? "阶段已取消"
+                    : s
+    const stageCard = stage
+      ? ui.col(
+          {
+            key: "stage-card",
+            w: "full",
+            gap: 5,
+            px: 10,
+            py: 8,
+            radius: 8,
+            fill: "surface-1",
+            border: stage.state === "awaiting_acceptance" ? "status-warning" : "border-weak",
+            borderWidth: 1,
+          },
+          [
+            ui.row({ gap: 6, align: "center", w: "full" }, [
+              ui.badge({
+                text: stageLabel(stage.state),
+                variant: stage.state === "awaiting_acceptance" ? "warning" : stage.state === "accepted" ? "success" : stage.state === "cancelled" ? "neutral" : "accent",
+              }),
+              ui.text(stage.goal, { size: 12, weight: "semibold", grow: 1, truncate: true, help: stage.goal }),
+              ui.text(`第 ${stage.iteration}/${stage.maxIterations} 轮`, { size: 10, color: "text-weak" }),
+            ]),
+            stage.criteria?.length
+              ? ui.text(
+                  stage.criteria.map((c: Any) => `${c.required === false ? "○" : "●"} ${c.description}`).join("   "),
+                  {
+                    size: 10,
+                    color: "text-weak",
+                    wrap: true,
+                    maxLines: 3,
+                    help: stage.criteria.map((c: Any) => `${c.id}: ${c.description}${c.required === false ? "（可选）" : ""}`).join("\n"),
+                  },
+                )
+              : ui.text("尚未提交验收标准（等待 Manager 调用 room_stage_plan）", { size: 10, color: "text-weak" }),
+            lastCheck
+              ? ui.text(
+                  `最近检查：${lastCheck.verdict === "pass" ? "通过" : lastCheck.verdict === "fail" ? "未通过" : "阻塞"}` +
+                    (lastCheck.remainingIssues?.length ? ` · ${lastCheck.remainingIssues.slice(0, 2).join("；")}` : "") +
+                    (lastCheck.testedRevision ? ` · 版本 ${lastCheck.testedRevision}` : ""),
+                  {
+                    size: 10,
+                    color: "text-weak",
+                    wrap: true,
+                    maxLines: 2,
+                    help: `${lastCheck.integrationSummary ?? ""}\n${(lastCheck.remainingIssues ?? []).join("\n")}`,
+                  },
+                )
+              : null,
+            stage.autoPaused
+              ? ui.row({ gap: 6, align: "center", w: "full" }, [
+                  ui.text("自动推进已暂停", { size: 11, color: "status-warning", grow: 1 }),
+                  ui.button({
+                    key: "resume-stage",
+                    text: "继续自动推进",
+                    size: "small",
+                    variant: "outline",
+                    disabled: busy,
+                    onPress: view.Handler(() => resumeStage()),
+                  }),
+                ])
+              : null,
+          ],
+        )
+      : null
     const card = (d: Any) => {
       const isPending = d.state === "pending"
       const isTest = d.category === "player_test"
+      const isStageAcceptance = d.category === "stage_acceptance"
       const test = isTest ? d.test : null
-      const expanded = isPending ? expandedDecision === d.id || isTest : expandedDecision === d.id
+      const expanded = isPending ? expandedDecision === d.id || isTest || isStageAcceptance : expandedDecision === d.id
       const launch = test?.launch
       const terminal = testTerminals[d.id]
 
@@ -1312,19 +1402,25 @@ export default plugin.defineWindow((ctx: Any) => {
           ui.text(d.title, { size: 13, weight: "semibold", grow: 1, wrap: true }),
           ui.badge({
             text: isPending
-              ? isTest
-                ? "待玩家测试"
-                : "待决策"
+              ? isStageAcceptance
+                ? "待阶段验收"
+                : isTest
+                  ? "待玩家测试"
+                  : "待决策"
               : d.state === "approved"
-                ? "已处理"
+                ? isStageAcceptance
+                  ? "已验收"
+                  : "已处理"
                 : d.state === "rejected"
-                  ? "已拒绝"
+                  ? isStageAcceptance
+                    ? "要求修改"
+                    : "已拒绝"
                   : d.state === "cancelled"
                     ? "已取消"
                     : d.state,
             variant: isPending ? "warning" : "neutral",
           }),
-          ui.badge({ text: isTest ? "玩家测试" : d.category, variant: "subtle" }),
+          ui.badge({ text: isStageAcceptance ? "阶段验收" : isTest ? "玩家测试" : d.category, variant: "subtle" }),
         ]),
         ui.text(
           `由 ${nameOf(d.submittedByManagerId)} 提交${(d.taskIds ?? []).length ? ` · 关联 ${d.taskIds.length} 个任务` : ""}${d.blockingScope === "room" ? " · 阻塞房间调度" : ""}`,
@@ -1373,15 +1469,18 @@ export default plugin.defineWindow((ctx: Any) => {
               ? ui.button({ text: "展开选项", size: "small", variant: "outline", onPress: () => { expandedDecision = d.id; bump() } })
               : null,
           isPending && d.recommendedOptionId && !isTest
-            ? ui.button({ text: "按推荐继续", size: "small", variant: "primary", onPress: view.Handler(() => resolveDecision(d.id, "continue")) })
+            ? ui.button({ text: isStageAcceptance ? "按推荐验收" : "按推荐继续", size: "small", variant: "primary", onPress: view.Handler(() => resolveDecision(d.id, "continue")) })
             : null,
-          isPending && !isTest ? ui.button({ text: "拒绝", size: "small", variant: "ghost", onPress: view.Handler(() => resolveDecision(d.id, "reject")) }) : null,
+          isPending && !isTest && !isStageAcceptance
+            ? ui.button({ text: "拒绝", size: "small", variant: "ghost", onPress: view.Handler(() => resolveDecision(d.id, "reject")) })
+            : null,
           ui.spacer(),
           ui.text(d.createdAt ? new Date(d.createdAt).toLocaleString("zh-CN") : "", { size: 10, color: "text-weak" }),
         ]),
       ])
     }
     return ui.col({ w: "full", grow: 1, minH: 0, gap: 8, scrollY: true }, [
+      stageCard,
       pending.length === 0 ? ui.text("暂无待决策事项", { size: 12, color: "text-weak" }) : null,
       ...pending.map(card),
       resolved.length > 0 ? ui.text("已处理", { size: 12, weight: "semibold", color: "text-weak" }) : null,
@@ -1531,6 +1630,13 @@ export default plugin.defineWindow((ctx: Any) => {
         state?.members?.length ?? 0,
         state?.run?.state ?? "",
         state?.run?.usedWakes ?? "",
+        state?.stage?.state ?? "",
+        state?.stage?.revision ?? "",
+        state?.stage?.iteration ?? "",
+        state?.stage?.autoPaused ?? "",
+        state?.stage?.goal ?? "",
+        state?.stage?.criteria?.length ?? 0,
+        state?.stageChecks?.length ?? 0,
         atBottom,
         scrollEpoch,
         runningTestId,

@@ -1,6 +1,6 @@
 # opencode-rooms
 
-把同一个 OpenCode 服务器上的多个真实会话放进「房间」里协作：群聊、定向 @、Manager / Worker 分层管理、待你决定的收件箱、玩家测试一键启动、按需共享产物。普通消息只落库，不会偷偷塞进其他会话的上下文、浪费 token。
+把同一个 OpenCode 服务器上的多个真实会话放进「房间」里协作：群聊、定向 @、Manager / Worker 分工、阶段目标与验收闭环、待你决定的收件箱、玩家测试一键启动、按需共享产物。普通消息只落库，不会偷偷塞进其他会话的上下文、浪费 token。
 
 适用环境：**OpenCode V2 / Desktop 2.6.7**（插件 API 2.6.7，Desktop GUI contract 1.22）。目前只支持 OpenCode 运行时；外部 Agent 适配器（Codex / Gemini 等）已在数据模型预留，尚未实现。
 
@@ -15,6 +15,13 @@
   - 等待你决定时零模型调用、不挂起进程；你的选择会唤醒提交者
   - **退出管理**：成员页「退出管理」或 Manager 行的「取消管理权」会取消所有 Manager 的管理权限、清空汇报关系并退回自由模式；进行中的任务、普通待决策与未投递自动唤醒会被取消（待玩家测试保留），历史记录保留
   - **Manager 停滞兜底**：Worker 上报 blocked / completed 后超过 3 分钟 Manager 仍无动作，自动生成一条「任务停滞」待决策提醒你（可「唤醒 Manager 继续处理」或「我知道了，稍后处理」），避免全员静默休息。Manager 的唤醒仍在排队或刚送达时不会误报；若本轮预算耗尽，会立刻生成「自动唤醒预算耗尽」待决策（追加 50 次并继续 / 先停在这里）
+- **阶段闭环（Stage Orchestrator）**：
+  - 用户只给一个阶段目标（如“完整的第一阶段 demo”）；Manager 用 `room_stage_plan` 提交可验证验收标准，再拆任务派给 Worker
+  - Worker 汇报 → Manager 审核 → 所有任务收尾后 Manager 必须做统一集成检查并用 `room_stage_check` 提交结果（每项验收标准需给出本房间真实存在的 evidenceRefs）
+  - **通过**：插件原子生成「阶段验收」待决策（确认验收 / 要求继续修改），只有你确认才进入已验收并结束本轮 Run；不会自动开始下一阶段
+  - **未通过**：进入下一轮迭代继续派活；**阻塞**：不消耗迭代，先处理阻塞
+  - **自动接力**：Manager 结束回合（`experimental.idle` hook）或 Worker 汇报 / 预算恢复 / 人工决策后，插件按结构化状态计算下一步义务（规划 / 派任务 / 审核 / 处理阻塞 / 阶段检查）并唤醒 Manager；同一状态连续 2 次自动唤醒无实质进展即停止并生成「Manager 连续无进展」待决策
+  - 迭代上限默认 5 轮；达到上限生成「阶段迭代达到上限」待决策，可追加 1 轮或暂停自动推进（成员页「待决策」顶部阶段卡片可「继续自动推进」）；阶段等待验收期间冻结任务、验收标准与产物发布
 - **玩家测试闭环**：任何成员在需要你试玩 / 看 / 听 / 手动确认时必须用 `room_test_request` 提交「待玩家测试」卡片，写明目标、准备、步骤、预期和准备好的启动方式（命令 / URL / 文件）。GUI 里点「开始测试」可直接在内嵌终端运行命令，点「通过 / 有问题」才唤醒 AI 继续。
 - **预算与防循环**：每轮运行默认 8 次自动唤醒（预留 1 次给 Manager），单任务链最多 3 层 / 6 次唤醒，单 Worker 单活动任务，返工最多 2 轮；额度和暂停由房间头部的一个「自动唤醒」按钮控制。
 - **省 token**：非房间成员的普通会话看不到任何 `room_*` 工具；成员只看到自己角色能用的工具（Worker 看不到指派/审核/决策工具）；系统简报只保留最小规则，不再每次注入成员名单、工作区路径、预算计数等动态信息（改为按需 `room_members` / `room_tasks` 查询）。
@@ -72,10 +79,12 @@ npm install
 ### 管理模式建议流程
 
 1. 建管理房间，把 3 个会话加入：第一个自动 Manager，其余 Worker。
-2. 在 Manager 自己的会话里告诉它目标；它会收到系统简报，知道自己的角色、成员名单、memberId 和工作区。
-3. Manager 用 `room_task_assign` 分派任务（写入目标、验收标准、允许范围、禁止事项）。
-4. Worker 执行并 `room_task_report` 汇报；完成 / 阻塞 / 需要决策会唤醒 Manager。Manager 必要时 `room_task_review` 或 `room_decision_request`。
-5. 需要你实机验证时，任何成员都可以 `room_test_request` 直接提交，不会只在聊天里叫你。
+2. 在 Manager 自己的会话里告诉它目标（例如“我要完整的第一阶段 demo”）；它会收到系统简报，知道自己的角色、成员名单、memberId、工作区和当前阶段。
+3. Manager 用 `room_stage_plan` 提交目标与可验证验收标准；系统自动建/接本轮 Run。
+4. Manager 用 `room_task_assign` 分派任务（写入目标、验收标准、允许范围、禁止事项）。
+5. Worker 执行并 `room_task_report` 汇报；完成 / 阻塞 / 需要决策会唤醒 Manager。Manager 用 `room_task_review` 审核、`room_decision_request` 询问你。
+6. 所有任务收尾后，插件自动接力提醒 Manager 做统一集成检查；Manager 用 `room_stage_check(verdict, criteriaResults, evidenceRefs, integrationSummary, stageRevision)` 提交结果。
+7. 通过时你在「待决策」看到阶段验收卡片（顶部有阶段进度卡），点「确认验收」结束本轮，或点「要求继续修改」进入下一轮。需要你实机验证时，任何成员都可以 `room_test_request` 直接提交。
 
 ## 工具（`room_*` 命名空间，权限 action：`rooms`）
 
@@ -86,10 +95,12 @@ npm install
 | `room_read` | 按需读取房间消息历史 |
 | `room_send` | 发消息；`targetMemberIds` 指定被唤醒成员（Agent 每次最多一个） |
 | `room_status` | 被动进度更新，不唤醒任何人 |
-| `room_tasks` / `room_task_get` | 查看任务与汇报 |
+| `room_tasks` / `room_task_get` | 查看任务、汇报与当前阶段 / 最近阶段检查 |
 | `room_task_assign` | Manager 指派任务（默认完成后通知 Manager） |
 | `room_task_report` | Worker 汇报：progress / checkpoint / completed / blocked / decision_needed / critical_incident |
 | `room_task_review` | Manager 审核：approve / rework / cancel |
+| `room_stage_plan` | 根 Manager 创建/规划阶段：提交目标与可验证验收标准（执行开始后冻结） |
+| `room_stage_check` | 根 Manager 提交统一集成检查：pass / fail / blocked + 每项验收证据与 `stageRevision`；pass 原子生成人工验收决策 |
 | `room_decision_request` | 提交人类决策（需要 Manager 或自由房间无 Manager） |
 | `room_test_request` | 提交玩家测试请求（任何成员，包括管理房间的 Worker） |
 | `room_decision_read` | 读取决策与结果 |
@@ -97,7 +108,7 @@ npm install
 
 ### RPC（`rooms`）
 
-`overview`, `getRoomState`, `createRoom`, `deleteRoom`, `archiveRoom`, `unarchiveRoom`, `addMember`, `removeMember`, `setManager`, `setRoomMode`, `startRun`, `pauseRun`, `resumeRun`, `addBudget`, `cancelRun`, `sendHumanMessage`, `listDecisions`, `resolveDecision`。
+`overview`, `getRoomState`, `createRoom`, `deleteRoom`, `archiveRoom`, `unarchiveRoom`, `addMember`, `removeMember`, `setManager`, `setRoomMode`, `startStage`, `resumeStage`, `startRun`, `pauseRun`, `resumeRun`, `addBudget`, `cancelRun`, `sendHumanMessage`, `listDecisions`, `resolveDecision`。
 
 ## 房间很多时
 
@@ -116,7 +127,7 @@ npm install
 ## 开发与验证
 
 ```bash
-npm test            # node:test 核心测试（23 项）
+npm test            # node:test 核心测试（34 项）
 npm run typecheck   # 服务端类型检查
 npm run typecheck:gui
 ```
@@ -137,8 +148,7 @@ npm run typecheck:gui
 - 投递回执依赖原生 `session.inbox.delivered` 事件；极少数情况下可能停留在 `admitted`。
 - GUI 的自动刷新为 2.5 秒轮询；右侧滚动条沿用 Desktop 原生滚动条，无法自定义样式。
 - 仅支持同 OpenCode Server 内的 `opencode` 会话；跨机器、外部 Agent（Codex / Gemini）、文件复制到工作区（materialize）、多级管理 / 多 Manager 尚未实现（当前只有单个 Manager + 平铺 Worker）。
-- 「阶段验收 / 自动推进闭环」（阶段目标、验收标准、统一集成检查、Manager 自动接力与人工验收）尚未实现，目前只到任务指派 / 审核 / 决策层级。
-- 还没有用真实多会话做过完整管理流程的长跑压力测试。
+- 阶段自动接力依赖 OpenCode 的 `session.hook("experimental.idle")`；插件校验验收结构、证据引用存在性、开放任务/待决策与版本冻结，但不能证明 AI 的测试结论真实正确，最终仍由你确认验收。真实多会话长跑压力测试尚未完成。
 
 ## License
 

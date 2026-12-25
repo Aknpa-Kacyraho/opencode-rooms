@@ -64,6 +64,19 @@ export const RoomsRpc = Rpc.define({
       },
       output: anyObject,
     },
+    startStage: {
+      input: {
+        type: "object",
+        properties: { roomId: str, goal: str, maxIterations: num, token: str },
+        required: ["roomId", "goal"],
+        additionalProperties: false,
+      },
+      output: anyObject,
+    },
+    resumeStage: {
+      input: { type: "object", properties: { roomId: str, token: str }, required: ["roomId"], additionalProperties: false },
+      output: anyObject,
+    },
     startRun: {
       input: {
         type: "object",

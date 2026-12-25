@@ -32,6 +32,10 @@ export type DecisionCategory =
   | "conflict"
   | "incident"
   | "player_test"
+  | "stage_acceptance"
+export type StageState = "planning" | "executing" | "reviewing" | "verifying" | "awaiting_acceptance" | "accepted" | "cancelled"
+export type StageVerdict = "pass" | "fail" | "blocked"
+export type CriterionResultValue = "pass" | "fail" | "unverified"
 export type DecisionState = "pending" | "approved" | "rejected" | "cancelled" | "expired" | "superseded"
 export type ResolutionKind = "select_option" | "reject" | "new_instruction" | "continue"
 export type RunState = "running" | "paused" | "waiting_decision" | "budget_exhausted" | "review_required" | "completed" | "cancelled"
@@ -104,6 +108,7 @@ export interface Artifact {
 export interface WorkRun {
   id: ID
   roomId: ID
+  stageId: ID | null
   objective: string
   state: RunState
   maxAutoWakes: number
@@ -121,6 +126,8 @@ export interface WorkOrder {
   id: ID
   roomId: ID
   runId: ID
+  stageId: ID | null
+  iteration: number | null
   assignedByMemberId: ID
   assignedToMemberId: ID
   objective: string
@@ -171,11 +178,59 @@ export interface PlayerTestPayload {
   launch?: PlayerTestLaunch
 }
 
+export interface AcceptanceCriterion {
+  id: string
+  description: string
+  required: boolean
+}
+
+export interface CriterionResult {
+  criterionId: string
+  result: CriterionResultValue
+  evidenceRefs: string[]
+  explanation: string
+}
+
+export interface Stage {
+  id: ID
+  roomId: ID
+  goal: string
+  state: StageState
+  criteria: AcceptanceCriterion[]
+  iteration: number
+  maxIterations: number
+  revision: number
+  autoPaused: boolean
+  noProgressCount: number
+  lastRelayFingerprint: string | null
+  createdAt: number
+  updatedAt: number
+  acceptedAt: number | null
+}
+
+export interface StageCheck {
+  id: ID
+  roomId: ID
+  stageId: ID
+  stageRevision: number
+  iteration: number
+  managerMemberId: ID
+  verdict: StageVerdict
+  criteriaResults: CriterionResult[]
+  integrationSummary: string
+  testedRevision: string | null
+  artifactRefs: string[]
+  remainingIssues: string[]
+  createdAt: number
+}
+
 export interface DecisionRequest {
   test?: PlayerTestPayload | null
   id: ID
   roomId: ID
   runId: ID
+  stageId: ID | null
+  stageRevision: number | null
   sourceMemberId: ID
   submittedByManagerId: ID
   taskIds: ID[]

@@ -88,6 +88,8 @@ CREATE TABLE IF NOT EXISTS deliveries (
   external_message_id TEXT,
   chain_id TEXT,
   run_id TEXT,
+  stage_id TEXT,
+  stage_revision INTEGER,
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL
 );
@@ -95,6 +97,7 @@ CREATE TABLE IF NOT EXISTS deliveries (
 CREATE TABLE IF NOT EXISTS runs (
   id TEXT PRIMARY KEY,
   room_id TEXT NOT NULL REFERENCES rooms(id),
+  stage_id TEXT,
   objective TEXT NOT NULL,
   state TEXT NOT NULL,
   max_auto_wakes INTEGER NOT NULL,
@@ -112,6 +115,8 @@ CREATE TABLE IF NOT EXISTS tasks (
   id TEXT PRIMARY KEY,
   room_id TEXT NOT NULL REFERENCES rooms(id),
   run_id TEXT NOT NULL,
+  stage_id TEXT,
+  iteration INTEGER,
   assigned_by_member_id TEXT NOT NULL,
   assigned_to_member_id TEXT NOT NULL,
   objective TEXT NOT NULL,
@@ -142,6 +147,8 @@ CREATE TABLE IF NOT EXISTS decisions (
   id TEXT PRIMARY KEY,
   room_id TEXT NOT NULL REFERENCES rooms(id),
   run_id TEXT NOT NULL,
+  stage_id TEXT,
+  stage_revision INTEGER,
   source_member_id TEXT NOT NULL,
   submitted_by_manager_id TEXT NOT NULL,
   task_ids TEXT NOT NULL DEFAULT '[]',
@@ -159,6 +166,45 @@ CREATE TABLE IF NOT EXISTS decisions (
   resolved_at INTEGER,
   test_payload TEXT
 );
+
+CREATE TABLE IF NOT EXISTS stages (
+  id TEXT PRIMARY KEY,
+  room_id TEXT NOT NULL REFERENCES rooms(id),
+  goal TEXT NOT NULL,
+  state TEXT NOT NULL,
+  criteria TEXT NOT NULL DEFAULT '[]',
+  iteration INTEGER NOT NULL DEFAULT 1,
+  max_iterations INTEGER NOT NULL DEFAULT 5,
+  revision INTEGER NOT NULL DEFAULT 1,
+  auto_paused INTEGER NOT NULL DEFAULT 0,
+  no_progress_count INTEGER NOT NULL DEFAULT 0,
+  last_relay_fingerprint TEXT,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  accepted_at INTEGER
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_stages_active_room
+  ON stages(room_id)
+  WHERE state IN ('planning','executing','reviewing','verifying','awaiting_acceptance');
+
+CREATE TABLE IF NOT EXISTS stage_checks (
+  id TEXT PRIMARY KEY,
+  room_id TEXT NOT NULL REFERENCES rooms(id),
+  stage_id TEXT NOT NULL REFERENCES stages(id),
+  stage_revision INTEGER NOT NULL,
+  iteration INTEGER NOT NULL,
+  manager_member_id TEXT NOT NULL,
+  verdict TEXT NOT NULL,
+  criteria_results TEXT NOT NULL DEFAULT '[]',
+  integration_summary TEXT NOT NULL DEFAULT '',
+  tested_revision TEXT,
+  artifact_refs TEXT NOT NULL DEFAULT '[]',
+  remaining_issues TEXT NOT NULL DEFAULT '[]',
+  created_at INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_stage_checks_stage ON stage_checks(stage_id, created_at);
 
 CREATE TABLE IF NOT EXISTS resolutions (
   id TEXT PRIMARY KEY,
@@ -229,6 +275,14 @@ export class RoomStore {
     migrate("decisions", "test_payload", "ALTER TABLE decisions ADD COLUMN test_payload TEXT")
     migrate("deliveries", "run_id", "ALTER TABLE deliveries ADD COLUMN run_id TEXT")
     migrate("rooms", "archived_at", "ALTER TABLE rooms ADD COLUMN archived_at INTEGER")
+    migrate("tasks", "stage_id", "ALTER TABLE tasks ADD COLUMN stage_id TEXT")
+    migrate("tasks", "iteration", "ALTER TABLE tasks ADD COLUMN iteration INTEGER")
+    migrate("runs", "stage_id", "ALTER TABLE runs ADD COLUMN stage_id TEXT")
+    migrate("decisions", "stage_id", "ALTER TABLE decisions ADD COLUMN stage_id TEXT")
+    migrate("decisions", "stage_revision", "ALTER TABLE decisions ADD COLUMN stage_revision INTEGER")
+    migrate("deliveries", "stage_id", "ALTER TABLE deliveries ADD COLUMN stage_id TEXT")
+    migrate("deliveries", "stage_revision", "ALTER TABLE deliveries ADD COLUMN stage_revision INTEGER")
+    db.exec("CREATE INDEX IF NOT EXISTS idx_tasks_stage ON tasks(stage_id, iteration)")
     return store
   }
 

@@ -204,7 +204,13 @@ export default Plugin.define({
           const member = requireMember(service, input.roomId, context.sessionID)
           const tasks = service.listTasks(input.roomId, service.getActiveRun(input.roomId)?.id)
           const visible = member.role === "manager" ? tasks : tasks.filter((t) => t.assignedToMemberId === member.id)
-          return { tasks: visible, run: service.getActiveRun(input.roomId) ?? null }
+          const stage = service.getActiveStage(input.roomId) ?? null
+          return {
+            tasks: visible,
+            run: service.getActiveRun(input.roomId) ?? null,
+            stage,
+            stageChecks: stage ? service.listStageChecks(stage.id).slice(0, 5) : [],
+          }
         },
       )
 
@@ -291,6 +297,92 @@ export default Plugin.define({
           const task = service.getTask(input.taskId)
           const manager = requireMember(service, task.roomId, context.sessionID)
           return service.reviewTask({ taskId: input.taskId, managerMemberId: manager.id, decision: input.decision, note: input.note })
+        },
+      )
+
+      add(
+        "stage_plan",
+        "Root Manager only: create or plan the active stage. Submit the goal and concrete, verifiable acceptance criteria; criteria are frozen once execution starts. Re-calling is only allowed while a human-created stage is still in planning.",
+        {
+          type: "object",
+          properties: {
+            roomId: { type: "string" },
+            goal: { type: "string" },
+            criteria: {
+              type: "array",
+              minItems: 1,
+              items: {
+                type: "object",
+                properties: {
+                  id: { type: "string" },
+                  description: { type: "string" },
+                  required: { type: "boolean" },
+                },
+                required: ["description"],
+                additionalProperties: false,
+              },
+            },
+            maxIterations: { type: "number" },
+          },
+          required: ["roomId", "criteria"],
+          additionalProperties: false,
+        },
+        async (input, context) => {
+          const member = requireMember(service, input.roomId, context.sessionID)
+          return service.stagePlan({
+            roomId: input.roomId,
+            managerMemberId: member.id,
+            goal: input.goal,
+            criteria: input.criteria,
+            maxIterations: input.maxIterations,
+          })
+        },
+      )
+
+      add(
+        "stage_check",
+        "Root Manager only: record the unified integration check (verdict pass/fail/blocked, per-criterion results with real evidenceRefs from this room, integrationSummary). stageRevision must equal the current stage revision shown by room_tasks/briefing. A pass is only accepted when all required criteria pass with evidence, no stage tasks are open and no human decision is pending; it atomically submits an acceptance decision to the human. A blocked check keeps the iteration.",
+        {
+          type: "object",
+          properties: {
+            roomId: { type: "string" },
+            verdict: { type: "string", enum: ["pass", "fail", "blocked"] },
+            criteriaResults: {
+              type: "array",
+              items: {
+                type: "object",
+                properties: {
+                  criterionId: { type: "string" },
+                  result: { type: "string", enum: ["pass", "fail", "unverified"] },
+                  evidenceRefs: { type: "array", items: { type: "string" } },
+                  explanation: { type: "string" },
+                },
+                required: ["criterionId", "result"],
+                additionalProperties: false,
+              },
+            },
+            integrationSummary: { type: "string" },
+            testedRevision: { type: "string" },
+            artifactRefs: { type: "array", items: { type: "string" } },
+            remainingIssues: { type: "array", items: { type: "string" } },
+            stageRevision: { type: "number" },
+          },
+          required: ["roomId", "verdict", "criteriaResults", "integrationSummary", "stageRevision"],
+          additionalProperties: false,
+        },
+        async (input, context) => {
+          const member = requireMember(service, input.roomId, context.sessionID)
+          return service.stageCheck({
+            roomId: input.roomId,
+            managerMemberId: member.id,
+            verdict: input.verdict,
+            criteriaResults: input.criteriaResults,
+            integrationSummary: input.integrationSummary,
+            testedRevision: input.testedRevision ?? null,
+            artifactRefs: input.artifactRefs,
+            remainingIssues: input.remainingIssues,
+            stageRevision: input.stageRevision,
+          })
         },
       )
 
@@ -547,6 +639,19 @@ export default Plugin.define({
           assertAdmin(input)
           return service.setRoomMode(input.roomId, input.mode, "human")
         },
+        startStage: async (input: any) => {
+          assertAdmin(input)
+          return service.startStage({
+            roomId: input.roomId,
+            goal: input.goal,
+            maxIterations: input.maxIterations,
+            actor: "human",
+          })
+        },
+        resumeStage: async (input: any) => {
+          assertAdmin(input)
+          return service.resumeStage(input.roomId, "human")
+        },
         startRun: async (input: any) => {
           assertAdmin(input)
           return service.startRun(
@@ -619,14 +724,22 @@ export default Plugin.define({
       const lines: string[] = ["[opencode-rooms] Collaboration rooms:"]
       for (const me of memberships) {
         const room = service.getRoom(me.roomId)
+        const stage = service.getActiveStage(me.roomId)
         lines.push(`- "${room.name}" id=${room.id} mode=${room.mode} you=${me.name} (${me.role}, id=${me.id})`)
+        if (stage) {
+          const criteria = stage.criteria.map((c) => `${c.id}${c.required ? "" : "?"}:${c.description}`).join(" | ") || "(not planned yet)"
+          lines.push(
+            `  stage id=${stage.id} state=${stage.state} iteration=${stage.iteration}/${stage.maxIterations} revision=${stage.revision}${stage.autoPaused ? " auto_paused" : ""} goal="${stage.goal}"; criteria: ${criteria}`,
+          )
+        }
       }
       lines.push(
-        "Details on demand: room_members (peers/workspaces), room_tasks, room_read, room_decision_read.",
+        "Details on demand: room_members (peers/workspaces), room_tasks (tasks + stage + recent checks), room_read, room_decision_read.",
         "Rules:",
         "- Reply only with substance; never send acknowledgements. Passive replies/progress: room_send without targetMemberIds, or room_status.",
         "- To alert a member: room_send with targetMemberIds:[id]. Agents may target one member per call; never @all. Human messages may wake everyone; respond only if useful.",
         "- Managed room: Manager assigns via room_task_assign, reviews completed reports via room_task_review (approve/rework/cancel), escalates with room_decision_request (2+ options + recommendation) before ending its turn. Workers report via room_task_report and never call room_decision_request. Flat room (no Manager): any member may call room_decision_request.",
+        "- Stage workflow (managed): if a stage exists or the user gives a stage-level goal, call room_stage_plan once with verifiable criteria, assign tasks, review reports, then when no stage task is open run the unified integration check and call room_stage_check (pass/fail/blocked, per-criterion evidenceRefs from room tasks/reports/artifacts). A pass submits an acceptance decision to the human; never self-declare acceptance. If a [Stage relay] system message arrives, it is the plugin telling you a required action — execute it now.",
         "- If the user must play/look/listen/test manually, MUST call room_test_request with steps and a prepared one-click launch; never just ask in chat.",
         "- NEVER end your turn with a promise or plan to do work later ('接下来做/马上继续/下一步…') without executing it. Either do the next step now in this same turn, or if blocked call room_test_request / room_decision_request / report blocked. Do not stop after a passive report while work remains.",
         "- Before starting or testing, confirm every member works on the same agreed workspace / build copy / version (check room_members workspaces and recent reports). If someone is on a different version or copy, do not assume they match: report the mismatch to the Manager or call room_decision_request / room_test_request so the human can align the target version.",
@@ -647,7 +760,7 @@ export default Plugin.define({
           continue
         }
         const suffix = key === "room" ? "" : key.replace(/^room[._]/, "")
-        if ((suffix === "task_assign" || suffix === "task_review") && !hasManagerRole) delete tools[key]
+        if ((suffix === "task_assign" || suffix === "task_review" || suffix === "stage_plan" || suffix === "stage_check") && !hasManagerRole) delete tools[key]
         else if (suffix === "task_report" && !isWorkerRole) delete tools[key]
         else if (suffix === "decision_request" && !canDecision) delete tools[key]
       }
@@ -668,6 +781,22 @@ export default Plugin.define({
       })
     } catch (error) {
       console.error("[opencode-rooms] context hook failed:", error)
+    }
+
+    // Manager idle hook: when a Manager finishes its turn with no pending input, compute
+    // structured stage obligations and relay a wake only when one is actionable.
+    try {
+      await c.session.hook?.("experimental.idle", async (event: any) => {
+        const sessionID = event?.sessionID
+        if (!sessionID) return
+        try {
+          await service.relayStageForSession(sessionID)
+        } catch (error) {
+          console.error("[opencode-rooms] stage idle relay failed:", error)
+        }
+      })
+    } catch (error) {
+      console.error("[opencode-rooms] idle hook failed:", error)
     }
 
     // Keep delivery receipts in sync with session lifecycle. No model calls here.
@@ -704,10 +833,21 @@ export default Plugin.define({
       }
     }, 30000)
 
+    // Restart recovery: re-evaluate rooms with an active stage once after plugin load.
+    const startupTimer = setTimeout(() => {
+      for (const room of service.listRooms()) {
+        if (!service.getActiveStage(room.id)) continue
+        void service.scheduleReconcile(room.id, "plugin_startup").catch((error) => {
+          console.error("[opencode-rooms] startup stage reconcile failed:", error)
+        })
+      }
+    }, 2000)
+
     console.log(`[opencode-rooms] loaded (${service.listRooms().length} rooms)`)
 
     return () => {
       clearInterval(watchdog)
+      clearTimeout(startupTimer)
       controller.abort()
       service.dispose()
       try {
