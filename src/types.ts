@@ -235,7 +235,7 @@ export const DEFAULT_POLICY: RoomPolicy = {
   maxAutoWakes: 8,
   reservedWakes: 1,
   maxChainDepth: 3,
-  maxChainWakes: 4,
+  maxChainWakes: 6,
   maxConcurrentWakes: 2,
   maxPendingPerSession: 3,
   maxReviewRounds: 2,

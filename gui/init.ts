@@ -41,7 +41,18 @@ function avatarFill(seed: string): Any {
 }
 
 function downgradeHeadings(text: string): string {
-  return String(text ?? "").replace(/^[ \t]*#{1,6}[ \t]+(.+?)[ \t]*#*[ \t]*$/gm, "**$1**")
+  let inFence = false
+  return String(text ?? "")
+    .split("\n")
+    .map((line) => {
+      if (/^\s*(```|~~~)/.test(line)) {
+        inFence = !inFence
+        return line
+      }
+      if (inFence) return line
+      return line.replace(/^[ \t]*#{1,6}[ \t]+(.+?)[ \t]*#*[ \t]*$/, "**$1**")
+    })
+    .join("\n")
 }
 
 function taskStateLabel(state: string): string {
@@ -99,6 +110,11 @@ export default plugin.defineWindow((ctx: Any) => {
   let pendingInitialized = false
   let runningTestId = ""
   let testTerminals: Record<string, Any> = {}
+  let testExits: Record<string, number | undefined> = {}
+  let sending = false
+  let refreshSeq = 0
+  let currentDirectory = ""
+  const adminToken = String(ctx.options?.adminToken ?? ctx.options?.token ?? "")
   const isWindows = /win/i.test(String(App?.Platform ?? ""))
 
   function bump() {
@@ -137,7 +153,11 @@ export default plugin.defineWindow((ctx: Any) => {
     bump()
   }
 
-  async function rpc(method: string, input: Any = {}): Promise<Any> {
+  async function rpc(method: string, rawInput: Any = {}): Promise<Any> {
+    const input =
+      adminToken && rawInput && typeof rawInput === "object" && !Array.isArray(rawInput) && !("token" in rawInput)
+        ? { ...rawInput, token: adminToken }
+        : rawInput
     try {
       const res = await Server.RpcAsync("rooms", method, input)
       if (!res.ok) {
@@ -177,8 +197,7 @@ export default plugin.defineWindow((ctx: Any) => {
           variant: "default",
           sound: true,
           onClick: () => {
-            tab = "decisions"
-            void selectRoom(d.roomId)
+            void selectRoom(d.roomId, "decisions")
             try {
               Layout.OpenPanel("rooms")
             } catch {}
@@ -189,29 +208,55 @@ export default plugin.defineWindow((ctx: Any) => {
     knownPending = nextSeen
   }
 
+  function cleanupTestTerminals(nextState: Any) {
+    if (!nextState?.decisions) return
+    const pendingIds = new Set((nextState.decisions ?? []).filter((d: Any) => d.state === "pending").map((d: Any) => d.id))
+    for (const id of Object.keys(testTerminals)) {
+      if (pendingIds.has(id)) continue
+      try {
+        testTerminals[id]?.Close?.()
+      } catch {}
+      delete testTerminals[id]
+      delete testExits[id]
+      if (runningTestId === id) runningTestId = ""
+    }
+  }
+
   async function refresh(roomId: string = selectedRoomId, force = false) {
+    const seq = ++refreshSeq
     const ov = await rpc("overview")
-    if (ov) overview = ov
+    if (seq !== refreshSeq) return
+    if (!ov) return
+    overview = ov
     let nextState = state
     if (roomId) {
       const s = await rpc("getRoomState", { roomId })
+      if (seq !== refreshSeq || roomId !== selectedRoomId) return
       if (s) nextState = s
     } else {
       nextState = null
     }
+    if (roomId !== selectedRoomId) return
     const sig = JSON.stringify([overview, nextState])
     if (!force && sig === lastSig) return
     lastSig = sig
     state = nextState
+    cleanupTestTerminals(nextState)
+    if (nextState?.members) {
+      const valid = new Set(nextState.members.map((m: Any) => m.id))
+      const filtered: Record<string, boolean> = {}
+      for (const [id, on] of Object.entries(selectedTargets)) if (valid.has(id)) filtered[id] = on
+      selectedTargets = filtered
+    }
     notifyPending(overview?.pendingDecisions ?? [])
     bump()
   }
 
-  async function selectRoom(roomId: string) {
+  async function selectRoom(roomId: string, targetTab: string = "chat") {
     selectedRoomId = roomId
     selectedTargets = {}
     passiveNote = false
-    tab = "chat"
+    tab = targetTab
     state = null
     lastSig = ""
     atBottom = true
@@ -228,6 +273,7 @@ export default plugin.defineWindow((ctx: Any) => {
       bump()
       return
     }
+    if (busy) return
     busy = true
     bump()
     const room = await rpc("createRoom", { name, mode: newRoomMode, objective: "" })
@@ -235,8 +281,7 @@ export default plugin.defineWindow((ctx: Any) => {
     if (room?.id) {
       roomNameEditor.SetText("")
       lastError = ""
-      selectedRoomId = room.id
-      await refresh(room.id)
+      await selectRoom(room.id, "chat")
     } else bump()
   }
 
@@ -279,61 +324,93 @@ export default plugin.defineWindow((ctx: Any) => {
   }
 
   async function sendMessage(textOverride?: string) {
-    if (!selectedRoomId) return
+    if (!selectedRoomId || sending) return
     const text = (textOverride ?? messageEditor.Text()).trim()
     if (!text) return
-    const targets = Object.keys(selectedTargets).filter((k) => selectedTargets[k])
-    const passive = passiveNote && targets.length === 0
-    const res = await rpc("sendHumanMessage", { roomId: selectedRoomId, text, targets, expectsReply: "yes", passive })
-    if (res) {
-      messageEditor.SetText("")
-      selectedTargets = {}
-      passiveNote = false
-      lastError = ""
-      atBottom = true
-      scrollEpoch++
-      await refresh()
+    sending = true
+    bump()
+    try {
+      const targets = passiveNote ? [] : Object.keys(selectedTargets).filter((k) => selectedTargets[k])
+      const res = await rpc("sendHumanMessage", { roomId: selectedRoomId, text, targets, expectsReply: "yes", passive: passiveNote })
+      if (res) {
+        if (messageEditor.Text().trim() === text) messageEditor.SetText("")
+        selectedTargets = {}
+        passiveNote = false
+        lastError = ""
+        atBottom = true
+        scrollEpoch++
+        await refresh()
+      }
+    } finally {
+      sending = false
+      bump()
     }
   }
 
   async function resolveDecision(decisionId: string, kind: string, optionId?: string) {
-    const pty = testTerminals[decisionId]
-    if (pty) {
-      try {
-        pty.Close?.()
-      } catch {}
-      delete testTerminals[decisionId]
-      if (runningTestId === decisionId) runningTestId = ""
+    if (busy) return
+    busy = true
+    bump()
+    try {
+      const res = await rpc("resolveDecision", {
+        decisionId,
+        kind,
+        selectedOptionId: optionId,
+        idempotencyKey: stamp(),
+      })
+      if (res) {
+        lastError = ""
+        const pty = testTerminals[decisionId]
+        if (pty) {
+          try {
+            pty.Close?.()
+          } catch {}
+        }
+        delete testTerminals[decisionId]
+        delete testExits[decisionId]
+        if (runningTestId === decisionId) runningTestId = ""
+      }
+      await refresh()
+    } finally {
+      busy = false
+      bump()
     }
-    const res = await rpc("resolveDecision", {
-      decisionId,
-      kind,
-      selectedOptionId: optionId,
-      idempotencyKey: stamp(),
-    })
-    if (res) lastError = ""
-    await refresh()
   }
 
   async function controlRun(method: string, payload: Any = {}) {
+    if (busy) return
     const run = state?.run ?? overview?.activeRuns?.[0]
     if (!run) return
-    const res = await rpc(method, { runId: run.id, ...payload })
-    if (res) lastError = ""
-    await refresh()
+    busy = true
+    bump()
+    try {
+      const res = await rpc(method, { runId: run.id, ...payload })
+      if (res) lastError = ""
+      await refresh()
+    } finally {
+      busy = false
+      bump()
+    }
   }
 
   async function startRun() {
+    if (busy) return
     const room = state?.room
     if (!room) return
-    const res = await rpc("startRun", { roomId: room.id, objective: room.objective || room.name })
-    if (res) lastError = ""
-    await refresh()
+    busy = true
+    bump()
+    try {
+      const res = await rpc("startRun", { roomId: room.id, objective: room.objective || room.name })
+      if (res) lastError = ""
+      await refresh()
+    } finally {
+      busy = false
+      bump()
+    }
   }
 
   function currentWorkspace(): string {
-    const fromCtx = ctx?.location?.directory
-    if (fromCtx) return fromCtx
+    if (currentDirectory) return currentDirectory
     const memberDir = (state?.members ?? []).map((m: Any) => m.agent?.directory).find(Boolean)
     return memberDir || "."
   }
@@ -373,7 +450,14 @@ export default plugin.defineWindow((ctx: Any) => {
       return
     }
     const cwd = launch.cwd || currentWorkspace()
-    const directory = ctx?.location?.directory || cwd
+    const directory = currentDirectory || cwd
+    // Re-running: close the previous terminal first so its process does not leak.
+    const oldPty = testTerminals[d.id]
+    if (oldPty) {
+      try {
+        oldPty.Close?.()
+      } catch {}
+    }
     try {
       const pty = Terminal.Create({
         directory,
@@ -383,12 +467,15 @@ export default plugin.defineWindow((ctx: Any) => {
         args: isWindows ? ["/c", launch.value] : ["-c", launch.value],
       })
       testTerminals[d.id] = pty
+      testExits[d.id] = undefined
       runningTestId = d.id
       bump()
-      pty.Exited.Connect(() => {
-        if (testTerminals[d.id] === pty) delete testTerminals[d.id]
-        if (runningTestId === d.id) runningTestId = ""
-        bump()
+      pty.Exited.Connect((code?: number) => {
+        // Keep the terminal surface mounted so the user can still read the output/exit code.
+        if (testTerminals[d.id] === pty) {
+          testExits[d.id] = code
+          bump()
+        }
       })
     } catch (error) {
       copyTestLaunch(launch.value)
@@ -403,6 +490,7 @@ export default plugin.defineWindow((ctx: Any) => {
       pty?.Close?.()
     } catch {}
     delete testTerminals[d.id]
+    delete testExits[d.id]
     if (runningTestId === d.id) runningTestId = ""
     bump()
   }
@@ -422,7 +510,7 @@ export default plugin.defineWindow((ctx: Any) => {
     const rooms = overview?.rooms ?? []
     const pendingByRoom: Record<string, number> = {}
     for (const d of overview?.pendingDecisions ?? []) pendingByRoom[d.roomId] = (pendingByRoom[d.roomId] ?? 0) + 1
-    return ui.col({ w: 150, h: "full", gap: 6, px: 8, py: 8, fill: "surface-1", border: "border-weak", borderWidth: 1, radius: 8 }, [
+    return ui.col({ w: 112, h: "full", gap: 6, px: 6, py: 6, fill: "surface-1", border: "border-weak", borderWidth: 1, radius: 8 }, [
       ui.text("房间", { size: 12, weight: "semibold", color: "text-weak" }),
       ui.col({ gap: 2, w: "full", grow: 1, scrollY: true }, rooms.map((room: Any) => {
         const active = room.id === selectedRoomId
@@ -488,7 +576,7 @@ export default plugin.defineWindow((ctx: Any) => {
 
       const targetIds: string[] = m.targets ?? []
       const targetMembers = targetIds.map((id) => members.find((x: Any) => x.id === id)).filter(Boolean)
-      const allMembers = members.length > 0 && targetIds.length === members.length
+      const allMembers = members.length > 0 && targetIds.length === members.length && members.every((m: Any) => targetIds.includes(m.id))
       const time = new Date(m.createdAt).toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" })
       const whoNode = senderMember
         ? ui.box(
@@ -579,7 +667,7 @@ export default plugin.defineWindow((ctx: Any) => {
             size: "small",
             variant: selectedTargets[m.id] ? "primary" : "outline",
             help: `${st.label} · ${st.detail} · 工作区：${m.agent?.directory ?? "未记录工作区"}`,
-            onPress: () => { selectedTargets = { ...selectedTargets, [m.id]: !selectedTargets[m.id] }; bump() },
+            onPress: () => { passiveNote = false; selectedTargets = { ...selectedTargets, [m.id]: !selectedTargets[m.id] }; bump() },
           })
         }),
         allTo.length === 0
@@ -600,11 +688,11 @@ export default plugin.defineWindow((ctx: Any) => {
           text: passiveNote ? "仅记录：开" : "仅记录（不唤醒）",
           size: "small",
           variant: passiveNote ? "primary" : "ghost",
-          help: "不打 @ 时默认发给所有人；开启后只写入房间记录，不唤醒任何人",
-          onPress: () => { passiveNote = !passiveNote; bump() },
+          help: "开启后只写入房间记录，不唤醒任何人（会清空已选 @ 目标）",
+          onPress: () => { passiveNote = !passiveNote; if (passiveNote) selectedTargets = {}; bump() },
         }),
         ui.spacer(),
-        ui.button({ text: "发送", size: "small", variant: "primary", disabled: busy, onPress: view.Handler(() => sendMessage()) }),
+        ui.button({ text: "发送", size: "small", variant: "primary", disabled: busy || sending, onPress: view.Handler(() => sendMessage()) }),
       ]),
     ])
   }
@@ -665,7 +753,7 @@ export default plugin.defineWindow((ctx: Any) => {
       {
         group: "rooms-candidates",
         w: "full",
-        minH: 72,
+        minH: 32,
         onDragOver: view.Handler(() => {}),
         onDrop: view.Handler((ev: Any) => {
           const sid = ev.data
@@ -676,103 +764,96 @@ export default plugin.defineWindow((ctx: Any) => {
       },
       [
         ui.box(
-          { w: "full", h: 72, px: 10, py: 10, radius: 8, border: "border-weak", borderWidth: 1, align: "center", justify: "center" },
-          [ui.text("拖入会话卡片加入房间", { size: 12, color: "text-weak" })],
+          { w: "full", h: 32, px: 8, py: 4, radius: 6, fill: "surface-2", border: "border-weak", borderWidth: 1, align: "center", justify: "center" },
+          [ui.text("拖入会话以加入房间", { size: 11, color: "text-weak" })],
         ),
       ],
     )
 
-    const removeDrop = ui.dropZone(
-      {
-        group: "rooms-members",
-        w: "full",
-        minH: 56,
-        onDragOver: view.Handler(() => {}),
-        onDrop: view.Handler((ev: Any) => {
-          const mid = ev.data
-          if (mid) void removeMember(mid)
-        }),
-      },
-      [
-        ui.box(
-          { w: "full", h: 56, px: 10, py: 8, radius: 8, border: "border-weak", borderWidth: 1, align: "center", justify: "center" },
-          [ui.text("拖成员卡片到此处移出房间", { size: 12, color: "text-weak" })],
-        ),
-      ],
-    )
-
-    return ui.col({ w: "full", grow: 1, minH: 0, gap: 8, scrollY: true }, [
-      joinDrop,
+    return ui.col({ w: "full", grow: 1, minH: 0, gap: 10, scrollY: true, pr: 2 }, [
+      ui.text(`房间成员 · ${members.length} 人`, { size: 11, weight: "semibold", color: "text-weak" }),
       ...members.map((m: Any) => {
         const st = memberStatus(m)
-        return ui.col(
-          { key: `member-${m.id}`, w: "full", gap: 6, px: 8, py: 8, radius: 8, fill: "surface-1", border: "border-weak", borderWidth: 1 },
-          [
-            ui.dragItem({ key: `mdrag-${m.id}`, group: "rooms-members", data: m.id, w: "full" }, [
-              ui.col({ w: "full", gap: 2 }, [
-                ui.row({ gap: 6, align: "center", w: "full" }, [
-                  ui.box({ cursor: "pointer", help: "点击打开会话", onPress: view.Handler(() => openSession(m.agent?.sessionId)) }, [
-                    ui.text(m.name, { size: 13, weight: "semibold", truncate: true }),
-                  ]),
-                  ui.badge({ text: m.role === "manager" ? "Manager" : m.role === "worker" ? "Worker" : "Observer", variant: m.role === "manager" ? "accent" : "neutral" }),
-                  ui.badge({ text: st.label, variant: st.busy ? "success" : "subtle" }),
+        const roleLabel = m.role === "manager" ? "Manager" : m.role === "worker" ? "Worker" : "Observer"
+        return ui.col({ key: `member-${m.id}`, w: "full", gap: 4, px: 8, py: 6, radius: 6, fill: "surface-2" }, [
+          ui.row({ gap: 8, align: "start", w: "full" }, [
+            ui.box(
+              {
+                key: `avm-${m.id}`,
+                w: 24,
+                h: 24,
+                minW: 24,
+                minH: 24,
+                radius: 12,
+                fill: "surface-3",
+                align: "center",
+                justify: "center",
+                cursor: "pointer",
+                help: "点击打开会话",
+                onPress: view.Handler(() => openSession(m.agent?.sessionId)),
+              },
+              [ui.text(String(m.name ?? "?").slice(0, 1), { size: 11, weight: "bold", color: "text-strong" })],
+            ),
+            ui.col({ gap: 2, grow: 1, minW: 0 }, [
+              ui.row({ gap: 5, align: "center", w: "full" }, [
+                ui.box({ cursor: "pointer", help: `打开会话 · ${workspaceName(m.agent?.directory)}`, onPress: view.Handler(() => openSession(m.agent?.sessionId)) }, [
+                  ui.text(m.name, { size: 13, weight: "semibold", color: "text-strong", truncate: true }),
                 ]),
-                ui.text(`${st.label} · ${st.detail}`, { size: 11, color: st.busy ? "status-success" : "text-weak", truncate: true, help: `${st.label} · ${st.detail}` }),
-                ui.text(`工作区：${workspaceName(m.agent?.directory)}`, { size: 11, color: "text-weak", truncate: true, help: m.agent?.directory ?? "未记录工作区" }),
+                ui.text(roleLabel, { size: 10, color: m.role === "manager" ? "accent" : "text-weak" }),
+                ui.spacer(),
+                ui.text("●", { size: 9, color: st.busy ? "status-success" : "text-weaker" }),
+                ui.text(st.busy ? "工作中" : "空闲", { size: 10, color: st.busy ? "status-success" : "text-weak" }),
               ]),
-            ]),
-            m.role !== "manager"
-              ? ui.button({
-                  key: `promote-${m.id}`,
-                  text: "设为 Manager",
+              ui.text(workspaceName(m.agent?.directory), { size: 11, color: "text-weak", truncate: true, help: m.agent?.directory ?? "未记录工作区" }),
+              st.detail && st.detail !== "等待任务" ? ui.text(st.detail, { size: 11, color: "text-weak", wrap: true, maxLines: 2, help: st.detail }) : null,
+              ui.row({ key: `mact-${m.id}`, gap: 6, align: "center", w: "full" }, [
+                m.role !== "manager"
+                  ? ui.button({
+                      key: `promote-${m.id}`,
+                      text: "设为 Manager",
+                      size: "small",
+                      variant: "outline",
+                      onPress: view.Handler(() => makeManager(m.id)),
+                    })
+                  : null,
+                ui.button({
+                  key: `remove-${m.id}`,
+                  text: "移出",
                   size: "small",
                   variant: "outline",
-                  w: "full",
-                  minH: 30,
-                  onPress: view.Handler(() => makeManager(m.id)),
-                })
-              : null,
-            ui.button({
-              key: `remove-${m.id}`,
-              text: "移出房间",
-              size: "small",
-              variant: "outline",
-              w: "full",
-              minH: 30,
-              onPress: view.Handler(() => removeMember(m.id)),
-            }),
-          ],
-        )
+                  onPress: view.Handler(() => removeMember(m.id)),
+                }),
+              ]),
+            ]),
+          ]),
+        ])
       }),
-      removeDrop,
       ui.divider(),
-      ui.text("可加入的会话", { size: 12, weight: "semibold", color: "text-weak" }),
+      ui.text(`可加入会话 · ${candidates.length}`, { size: 11, weight: "semibold", color: "text-weak" }),
       ...candidates.map((s: Any) =>
-        ui.col(
-          { key: `cand-${s.id}`, w: "full", gap: 6, px: 8, py: 8, radius: 8, fill: "surface-1", border: "border-weak", borderWidth: 1 },
-          [
-            ui.dragItem({ key: `cdrag-${s.id}`, group: "rooms-candidates", data: s.id, w: "full" }, [
-              ui.col({ w: "full", gap: 2 }, [
+        ui.col({ key: `cand-${s.id}`, w: "full", gap: 2, px: 8, py: 6, radius: 6, fill: "surface-2" }, [
+          ui.row({ gap: 8, align: "center", w: "full" }, [
+            ui.dragItem({ key: `cdrag-${s.id}`, group: "rooms-candidates", data: s.id, grow: 1 }, [
+              ui.col({ w: "full", gap: 1, minW: 0 }, [
                 ui.box({ cursor: "pointer", help: "点击打开会话", onPress: view.Handler(() => openSession(s.id)) }, [
                   ui.text(s.title || s.id, { size: 12, weight: "semibold", truncate: true }),
                 ]),
-                ui.text(`工作区：${workspaceName(s.directory)}`, { size: 10, color: "text-weak", truncate: true, help: s.directory ?? "未记录工作区" }),
-                ui.text(s.id, { size: 10, color: "text-weak", truncate: true }),
+                ui.text(workspaceName(s.directory), { size: 10, color: "text-weak", truncate: true, help: s.directory ?? "未记录工作区" }),
               ]),
             ]),
             ui.button({
               key: `join-${s.id}`,
-              text: "加入房间",
+              text: "＋ 加入",
               size: "small",
               variant: "outline",
-              w: "full",
-              minH: 30,
+              minW: 56,
               onPress: view.Handler(() => addMember(s.id, "worker", s.title, s.directory ?? s.location?.directory)),
             }),
-          ],
-        ),
+          ]),
+        ]),
       ),
-      candidates.length === 0 ? ui.text("没有其他可加入的会话。", { size: 12, color: "text-weak" }) : null,
+      candidates.length === 0 ? ui.text("没有其他可加入的会话", { size: 11, color: "text-weak" }) : null,
+      joinDrop,
     ])
   }
 
@@ -819,21 +900,26 @@ export default plugin.defineWindow((ctx: Any) => {
                       ? ui.text(`工作目录：${launch.cwd || currentWorkspace()}`, { size: 10, color: "text-weak", truncate: true })
                       : null,
                   ]),
-                  ui.row({ gap: 6, align: "center", w: "full" }, [
-                    launch.kind === "url"
-                      ? ui.button({ text: "打开链接", size: "small", variant: "primary", onPress: view.Handler(() => startTest(d)) })
-                      : launch.kind === "file"
-                        ? ui.button({ text: "打开文件", size: "small", variant: "primary", onPress: view.Handler(() => startTest(d)) })
-                        : ui.button({
-                            text: terminal ? "重新运行" : "开始测试",
-                            size: "small",
-                            variant: "primary",
-                            onPress: view.Handler(() => startTest(d)),
-                          }),
-                    ui.button({ text: "复制", size: "small", variant: "ghost", onPress: view.Handler(() => copyTestLaunch(launch.value)) }),
-                    terminal ? ui.button({ text: "关闭终端", size: "small", variant: "ghost", onPress: view.Handler(() => closeTest(d)) }) : null,
-                  ]),
+                  isPending
+                    ? ui.row({ gap: 6, align: "center", w: "full" }, [
+                        launch.kind === "url"
+                          ? ui.button({ text: "打开链接", size: "small", variant: "primary", onPress: view.Handler(() => startTest(d)) })
+                          : launch.kind === "file"
+                            ? ui.button({ text: "打开文件", size: "small", variant: "primary", onPress: view.Handler(() => startTest(d)) })
+                            : ui.button({
+                                text: terminal ? "重新运行" : "开始测试",
+                                size: "small",
+                                variant: "primary",
+                                onPress: view.Handler(() => startTest(d)),
+                              }),
+                        ui.button({ text: "复制", size: "small", variant: "ghost", onPress: view.Handler(() => copyTestLaunch(launch.value)) }),
+                        terminal ? ui.button({ text: "关闭终端", size: "small", variant: "ghost", onPress: view.Handler(() => closeTest(d)) }) : null,
+                      ])
+                    : null,
                 ])
+              : null,
+            testExits[d.id] !== undefined
+              ? ui.text(`测试进程已退出（code ${testExits[d.id]}）`, { size: 11, color: "text-weak" })
               : null,
             terminal
               ? ui.box({ w: "full", h: 220, radius: 6, clip: 6, border: "border-weak", borderWidth: 1 }, [
@@ -993,9 +1079,9 @@ export default plugin.defineWindow((ctx: Any) => {
     id: "rooms",
     title: "Rooms",
     description: "多会话群聊、分层管理与待决策收件箱",
-    wide: true,
-    width: 460,
+    width: 340,
     render: (view: Any, props: Any) => {
+      currentDirectory = props.directory ?? ""
       const version = [
         changed.Version(),
         roomNameEditor.Version(),
@@ -1004,6 +1090,7 @@ export default plugin.defineWindow((ctx: Any) => {
         tab,
         newRoomMode,
         passiveNote,
+        sending,
         lastError,
         busy,
         expandedDecision,
@@ -1018,6 +1105,9 @@ export default plugin.defineWindow((ctx: Any) => {
         atBottom,
         scrollEpoch,
         runningTestId,
+        Object.entries(testExits)
+          .map(([k, v]) => `${k}:${v ?? "running"}`)
+          .join(","),
         (overview?.pendingDecisions ?? []).map((d: Any) => d.id).join(","),
         (state?.members ?? [])
           .map((m: Any) => {
@@ -1036,6 +1126,7 @@ export default plugin.defineWindow((ctx: Any) => {
             return ""
           }
         })(),
+        lastSig,
       ].join("|")
       const pendingAll: Any[] = overview?.pendingDecisions ?? []
       return view.Memo("rooms-panel", version, () =>
@@ -1051,8 +1142,7 @@ export default plugin.defineWindow((ctx: Any) => {
                   onPress: view.Handler(() => {
                     const d = pendingAll[0]
                     if (!d) return
-                    tab = "decisions"
-                    void selectRoom(d.roomId)
+                    void selectRoom(d.roomId, "decisions")
                   }),
                 })
               : null,
@@ -1082,12 +1172,6 @@ export default plugin.defineWindow((ctx: Any) => {
       const s = Sessions.Get(sessionId)
       return addMember(sessionId, "worker", s?.title, s?.directory)
     },
-  })
-
-  void Server.OnEvent("rpc.rooms.changed", { allServers: true }).Connect(() => {
-    task.spawn(async () => {
-      await refresh()
-    })
   })
 
   void Sessions.Changed.Connect(() => {

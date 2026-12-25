@@ -86,6 +86,7 @@ CREATE TABLE IF NOT EXISTS deliveries (
   state TEXT NOT NULL,
   external_message_id TEXT,
   chain_id TEXT,
+  run_id TEXT,
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL
 );
@@ -217,6 +218,10 @@ export class RoomStore {
     if (!decisionCols.some((c) => c.name === "test_payload")) {
       db.exec("ALTER TABLE decisions ADD COLUMN test_payload TEXT")
     }
+    const deliveryCols = db.prepare("PRAGMA table_info(deliveries)").all() as Array<{ name?: string }>
+    if (!deliveryCols.some((c) => c.name === "run_id")) {
+      db.exec("ALTER TABLE deliveries ADD COLUMN run_id TEXT")
+    }
     return store
   }
 
@@ -240,8 +245,8 @@ export class RoomStore {
   transaction<T>(fn: () => T): T {
     if (this.inTx) return fn()
     this.inTx = true
-    this.db.exec("BEGIN IMMEDIATE")
     try {
+      this.db.exec("BEGIN IMMEDIATE")
       const result = fn()
       this.db.exec("COMMIT")
       return result

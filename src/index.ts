@@ -367,7 +367,7 @@ export default Plugin.define({
             options: input.options as DecisionOption[],
             recommendedOptionId: input.recommendedOptionId ?? null,
             taskIds: input.taskIds ?? [],
-            blockingScope: input.blockingScope ?? "none",
+            blockingScope: input.blockingScope,
             test: input.test ?? null,
           })
         },

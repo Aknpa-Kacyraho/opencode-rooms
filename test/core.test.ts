@@ -13,7 +13,11 @@ async function setup() {
   const store = await RoomStore.open(join(dir, "rooms.sqlite"))
   const adapter = new FakeAdapter()
   let tick = 1000
-  const service = new RoomService(store, adapter, { artifactsDir: join(dir, "artifacts"), now: () => ++tick })
+  const service = new RoomService(store, adapter, {
+    artifactsDir: join(dir, "artifacts"),
+    now: () => ++tick,
+    policy: { maxPendingPerSession: 99, maxConcurrentWakes: 99 },
+  })
   const cleanup = () => {
     store.close()
     rmSync(dir, { recursive: true, force: true })
@@ -144,14 +148,19 @@ test("managed room: task reports wake manager only when needed; decisions pause 
     assert.equal(p.deliveries.queued, 0)
     assert.equal(t.adapter.delivered.length, wakeCountAfterAssign)
 
-    const c = await t.service.reportTask({ taskId: assigned.task.id, workerMemberId: workerA.id, type: "completed", text: "done" })
-    assert.equal(c.deliveries.queued, 0) // passive completion
-    assert.equal(c.task.state, "review")
-
     const blocked = await t.service.reportTask({ taskId: assigned.task.id, workerMemberId: workerA.id, type: "blocked", text: "need wider area" })
     assert.equal(blocked.deliveries.queued, 1)
     assert.equal(blocked.task.state, "blocked")
     assert.equal(t.adapter.delivered.at(-1)!.member.id, manager.id)
+
+    const c = await t.service.reportTask({ taskId: assigned.task.id, workerMemberId: workerA.id, type: "completed", text: "done" })
+    assert.equal(c.deliveries.queued, 0) // passive completion
+    assert.equal(c.task.state, "review")
+    // Reporting again while in review is rejected.
+    await assert.rejects(
+      () => t.service.reportTask({ taskId: assigned.task.id, workerMemberId: workerA.id, type: "progress", text: "oops" }),
+      /task_in_review/,
+    )
 
     // Worker cannot issue a human decision request.
     await assert.rejects(
@@ -354,7 +363,7 @@ test("notify_manager completion wakes manager; chain depth and chain budget are 
     // Build a chain deeper than maxChainDepth=3; the 4th hop must be skipped.
     const run = t.service.getActiveRun(room.id)!
     t.store.run("UPDATE runs SET max_chain_wakes = 2 WHERE id = ?", run.id)
-    const c = await t.service.sendMessage({ roomId: room.id, senderKind: "member", senderMemberId: workerA.id, text: "hop 0", targets: [manager.id], expectsReply: "yes" })
+    const c = await t.service.sendMessage({ roomId: room.id, senderKind: "member", senderMemberId: workerA.id, text: "hop 0", targets: [manager.id], expectsReply: "yes", chainId: "chain_test" })
     assert.equal(c.deliveries.queued, 1)
     const c2 = await t.service.sendMessage({
       roomId: room.id,

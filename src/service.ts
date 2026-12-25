@@ -308,6 +308,7 @@ export class RoomService {
   // ---------- rooms & membership (human administration) ----------
 
   async createRoom(input: { name: string; mode?: "flat" | "managed"; objective?: string; maxHierarchyDepth?: number; actor?: string }): Promise<Room> {
+    if (input.mode !== undefined && input.mode !== "flat" && input.mode !== "managed") throw new RoomError("invalid_mode", "Room mode must be flat or managed")
     const id = this.id("room")
     const now = this.now()
     const mode = input.mode ?? "flat"
@@ -359,6 +360,7 @@ export class RoomService {
     const existing = this.store.get("SELECT id FROM members WHERE room_id = ? AND session_id = ? AND left_at IS NULL", roomId, ref.sessionId)
     if (existing) throw new RoomError("already_member", `Session ${ref.sessionId} is already in room ${roomId}`)
     const role = input.role ?? "worker"
+    if (!["manager", "worker", "observer"].includes(role)) throw new RoomError("invalid_role", `Unsupported member role: ${String(role)}`)
     if (role === "manager" && room.rootManagerMemberId) {
       throw new RoomError("manager_exists", "Room already has a manager; use setManager")
     }
@@ -398,7 +400,14 @@ export class RoomService {
       this.now(),
     )
     if (role === "manager") {
-      this.store.run("UPDATE rooms SET root_manager_member_id = ?, hierarchy_version = hierarchy_version + 1 WHERE id = ?", id, roomId)
+      this.store.transaction(() => {
+        this.store.run(
+          "UPDATE rooms SET root_manager_member_id = ?, hierarchy_version = hierarchy_version + 1, mode = 'managed' WHERE id = ?",
+          id,
+          roomId,
+        )
+        this.store.run("UPDATE members SET reports_to = ? WHERE room_id = ? AND left_at IS NULL AND role = 'worker'", id, roomId)
+      })
     }
     this.audit(roomId, input.actor ?? "human", "member.add", { memberId: id, sessionId: ref.sessionId, role })
     return this.getMemberRow(id)
@@ -469,6 +478,20 @@ export class RoomService {
     const active = this.getActiveRun(roomId)
     if (active) throw new RoomError("run_active", `Room ${roomId} already has an active run ${active.id}`)
     const p = { ...this.policy, ...overrides }
+    const bad = (msg: string) => {
+      throw new RoomError("invalid_policy", msg)
+    }
+    const intIn = (name: string, value: number, min: number, max: number) => {
+      if (!Number.isInteger(value) || value < min || value > max) bad(`${name} must be an integer in [${min}, ${max}]`)
+    }
+    intIn("maxAutoWakes", p.maxAutoWakes, 1, 1000)
+    intIn("reservedWakes", p.reservedWakes, 0, p.maxAutoWakes)
+    intIn("maxChainDepth", p.maxChainDepth, 0, 20)
+    intIn("maxChainWakes", p.maxChainWakes, 1, p.maxAutoWakes)
+    intIn("maxConcurrentWakes", p.maxConcurrentWakes, 1, 100)
+    intIn("maxPendingPerSession", p.maxPendingPerSession, 1, 100)
+    intIn("maxReviewRounds", p.maxReviewRounds, 0, 10)
+    intIn("maxActiveTasksPerWorker", p.maxActiveTasksPerWorker, 1, 10)
     const id = this.id("run")
     const now = this.now()
     this.store.run(
@@ -491,7 +514,11 @@ export class RoomService {
   }
 
   private ensureRun(roomId: ID): WorkRun {
-    return this.getActiveRun(roomId) ?? this.startRun(roomId, this.getRoomRow(roomId).objective, {}, "system")
+    const active = this.getActiveRun(roomId)
+    if (active) return active
+    const anyRun = this.store.get("SELECT id FROM runs WHERE room_id = ? LIMIT 1", roomId)
+    if (anyRun) throw new RoomError("run_inactive", "No active run; a human must start a new run")
+    return this.startRun(roomId, this.getRoomRow(roomId).objective, {}, "system")
   }
 
   getRun(runId: ID): WorkRun {
@@ -500,6 +527,7 @@ export class RoomService {
 
   pauseRun(runId: ID, emergency = false, actor = "human"): WorkRun {
     const run = this.getRunRow(runId)
+    if (run.state === "cancelled" || run.state === "completed") throw new RoomError("run_closed", `Run is already ${run.state}`)
     const now = this.now()
     this.store.transaction(() => {
       this.store.run("UPDATE runs SET state = 'paused', updated_at = ? WHERE id = ?", now, runId)
@@ -517,6 +545,7 @@ export class RoomService {
 
   resumeRun(runId: ID, actor = "human"): WorkRun {
     const run = this.getRunRow(runId)
+    if (run.state === "cancelled" || run.state === "completed") throw new RoomError("run_closed", `Run is already ${run.state}`)
     const pending = this.store.get("SELECT COUNT(*) AS c FROM decisions WHERE run_id = ? AND state = 'pending'", runId) as any
     if (run.state === "waiting_decision" || Number(pending?.c ?? 0) > 0) {
       throw new RoomError("pending_decisions", "Resolve pending human decisions before resuming")
@@ -530,15 +559,13 @@ export class RoomService {
   }
 
   addBudget(runId: ID, extraWakes: number, actor = "human"): WorkRun {
-    if (!Number.isFinite(extraWakes) || extraWakes <= 0) throw new RoomError("invalid_budget", "extraWakes must be positive")
+    if (!Number.isInteger(extraWakes) || extraWakes < 1) throw new RoomError("invalid_budget", "extraWakes must be a positive integer")
     const run = this.getRunRow(runId)
+    if (run.state === "cancelled" || run.state === "completed") throw new RoomError("run_closed", `Run is already ${run.state}`)
     const now = this.now()
-    this.store.run(
-      "UPDATE runs SET max_auto_wakes = max_auto_wakes + ?, state = CASE WHEN state = 'budget_exhausted' THEN 'running' ELSE state END, updated_at = ? WHERE id = ?",
-      Math.floor(extraWakes),
-      now,
-      runId,
-    )
+    const roomBlock = this.store.get("SELECT COUNT(*) AS c FROM decisions WHERE run_id = ? AND state = 'pending' AND blocking_scope = 'room'", runId) as any
+    const nextState = Number(roomBlock?.c ?? 0) > 0 ? "waiting_decision" : run.state === "budget_exhausted" ? "running" : run.state
+    this.store.run("UPDATE runs SET max_auto_wakes = max_auto_wakes + ?, state = ?, updated_at = ? WHERE id = ?", extraWakes, nextState, now, runId)
     this.audit(run.roomId, actor, "run.addBudget", { runId, extraWakes })
     return this.getRunRow(runId)
   }
@@ -588,12 +615,25 @@ export class RoomService {
   }
 
   markCancelledByInbox(sessionId: string, inboxId: string): number {
-    return this.store.run(
-      "UPDATE deliveries SET state = 'cancelled', updated_at = ? WHERE target_session_id = ? AND external_message_id = ? AND state IN ('queued','admitted','unknown')",
-      this.now(),
-      sessionId,
-      inboxId,
-    ).changes
+    const now = this.now()
+    let changed = 0
+    this.store.transaction(() => {
+      const row = this.store.get(
+        "SELECT * FROM deliveries WHERE target_session_id = ? AND external_message_id = ? AND state IN ('queued','admitted','unknown') LIMIT 1",
+        sessionId,
+        inboxId,
+      ) as any
+      if (!row) return
+      changed = this.store.run("UPDATE deliveries SET state = 'cancelled', updated_at = ? WHERE id = ?", now, row.id).changes
+      if (changed > 0 && !String(row.reason).startsWith("human")) {
+        if (row.run_id) {
+          this.store.run("UPDATE runs SET used_wakes = MAX(used_wakes - 1, 0), updated_at = ? WHERE id = ?", now, row.run_id)
+          this.store.run("UPDATE runs SET state = 'running' WHERE id = ? AND state = 'budget_exhausted' AND used_wakes < max_auto_wakes", row.run_id)
+        }
+        this.store.run("UPDATE chain_wakes SET wake_count = MAX(wake_count - 1, 0) WHERE chain_id = ? AND room_id = ?", row.chain_id, row.room_id)
+      }
+    })
+    return changed
   }
 
   private countChainWakes(roomId: ID, chainId: ID): number {
@@ -608,8 +648,8 @@ export class RoomService {
       // it does not consume the auto-wake budget and still works while a room is paused.
       const deliveryId = this.id("dlv")
       this.store.run(
-        `INSERT INTO deliveries (id, room_id, message_id, member_id, target_session_id, reason, state, external_message_id, chain_id, created_at, updated_at)
-         VALUES (?, ?, NULL, ?, ?, ?, 'queued', NULL, ?, ?, ?)`,
+        `INSERT INTO deliveries (id, room_id, message_id, member_id, target_session_id, reason, state, external_message_id, chain_id, run_id, created_at, updated_at)
+         VALUES (?, ?, NULL, ?, ?, ?, 'queued', NULL, ?, NULL, ?, ?)`,
         deliveryId,
         roomId,
         member.id,
@@ -632,25 +672,26 @@ export class RoomService {
     if (run.usedWakes >= run.maxAutoWakes) return { ok: false, reason: "budget_exhausted" }
     if (!isManager && run.usedWakes >= workerLimit) return { ok: false, reason: "budget_reserved_for_manager" }
     const pending = this.store.get(
-      "SELECT COUNT(*) AS c FROM deliveries WHERE member_id = ? AND state IN ('queued','unknown')",
+      "SELECT COUNT(*) AS c FROM deliveries WHERE member_id = ? AND state IN ('queued','admitted','unknown')",
       member.id,
     ) as any
     if (Number(pending?.c ?? 0) >= run.maxPendingPerSession) return { ok: false, reason: "pending_limit" }
     const inflight = this.store.get(
-      "SELECT COUNT(*) AS c FROM deliveries WHERE room_id = ? AND state IN ('queued','unknown')",
+      "SELECT COUNT(*) AS c FROM deliveries WHERE room_id = ? AND state IN ('queued','admitted','unknown')",
       roomId,
     ) as any
     if (Number(inflight?.c ?? 0) >= run.maxConcurrentWakes) return { ok: false, reason: "concurrency_limit" }
     const deliveryId = this.id("dlv")
     this.store.run(
-      `INSERT INTO deliveries (id, room_id, message_id, member_id, target_session_id, reason, state, external_message_id, chain_id, created_at, updated_at)
-       VALUES (?, ?, NULL, ?, ?, ?, 'queued', NULL, ?, ?, ?)`,
+      `INSERT INTO deliveries (id, room_id, message_id, member_id, target_session_id, reason, state, external_message_id, chain_id, run_id, created_at, updated_at)
+       VALUES (?, ?, NULL, ?, ?, ?, 'queued', NULL, ?, ?, ?, ?)`,
       deliveryId,
       roomId,
       member.id,
       member.agent.sessionId,
       `auto:${member.role}`,
       chainId,
+      run.id,
       now,
       now,
     )
@@ -671,20 +712,26 @@ export class RoomService {
     const row = this.store.get("SELECT * FROM deliveries WHERE id = ?", deliveryId) as any
     try {
       const receipt = await this.adapter.deliver({ ...envelopeBase, deliveryId })
-      const state = receipt.state === "queued" ? "admitted" : receipt.state
+      const nextState = receipt.state === "unknown" ? "unknown" : "admitted"
+      // Conditional write: if the delivery was cancelled while we awaited the transport,
+      // never revive it as admitted/unknown.
       this.store.run(
-        "UPDATE deliveries SET state = ?, external_message_id = ?, updated_at = ? WHERE id = ?",
-        state === "unknown" ? "unknown" : "admitted",
+        "UPDATE deliveries SET state = ?, external_message_id = ?, updated_at = ? WHERE id = ? AND state = 'queued'",
+        nextState,
         receipt.externalMessageId ?? null,
         this.now(),
         deliveryId,
       )
     } catch (error) {
       const now = this.now()
-      this.store.run("UPDATE deliveries SET state = 'failed', updated_at = ? WHERE id = ?", now, deliveryId)
+      const marked = this.store.run("UPDATE deliveries SET state = 'failed', updated_at = ? WHERE id = ? AND state = 'queued'", now, deliveryId).changes
       // Refund the reserved wake so a transport failure does not silently burn budget.
-      if (row && !String(row.reason).startsWith("human")) {
-        this.store.run("UPDATE runs SET used_wakes = MAX(used_wakes - 1, 0), updated_at = ? WHERE room_id = ? AND state NOT IN ('completed','cancelled')", now, row.room_id)
+      if (marked > 0 && row && !String(row.reason).startsWith("human")) {
+        const runId = row.run_id ?? null
+        if (runId) {
+          this.store.run("UPDATE runs SET used_wakes = MAX(used_wakes - 1, 0), updated_at = ? WHERE id = ?", now, runId)
+          this.store.run("UPDATE runs SET state = 'running' WHERE id = ? AND state = 'budget_exhausted' AND used_wakes < max_auto_wakes", runId)
+        }
         this.store.run("UPDATE chain_wakes SET wake_count = MAX(wake_count - 1, 0) WHERE chain_id = ? AND room_id = ?", row.chain_id, row.room_id)
       }
     }
@@ -818,8 +865,24 @@ export class RoomService {
     if (input.senderKind === "member" && sender && targets.length > 1 && !input.allowMentionAll) {
       throw new RoomError("mention_all_forbidden", "Agents cannot @all; mention members individually or ask a human")
     }
-    const chainId = parent?.chainId ?? input.chainId ?? this.id("chain")
-    const depth = parent ? parent.depth + 1 : (input.depth ?? 0)
+    let inheritedChain: string | null = null
+    let inheritedDepth = 0
+    if (!parent && !input.chainId && input.senderKind === "member" && input.senderMemberId) {
+      // Agents cannot reset a causal chain by omitting parentMessageId: inherit the chain
+      // that woke this member most recently so chain depth/budget still binds.
+      const last = this.store.get(
+        "SELECT chain_id FROM deliveries WHERE room_id = ? AND member_id = ? AND chain_id IS NOT NULL ORDER BY created_at DESC LIMIT 1",
+        input.roomId,
+        input.senderMemberId,
+      ) as any
+      if (last?.chain_id) {
+        inheritedChain = last.chain_id
+        const maxRow = this.store.get("SELECT MAX(depth) AS d FROM messages WHERE room_id = ? AND chain_id = ?", input.roomId, last.chain_id) as any
+        inheritedDepth = Number(maxRow?.d ?? 0) + 1
+      }
+    }
+    const chainId = parent?.chainId ?? input.chainId ?? inheritedChain ?? this.id("chain")
+    const depth = parent ? parent.depth + 1 : (input.depth ?? inheritedDepth)
     const kind: MessageKind = input.kind ?? (targets.length > 0 ? "mention" : "post")
     const id = this.id("msg")
     const now = this.now()
@@ -974,6 +1037,7 @@ export class RoomService {
     if (task.assignedToMemberId !== worker.id) throw new RoomError("not_assignee", "Only the assigned worker can report this task")
     if (["done", "failed", "cancelled"].includes(task.state)) throw new RoomError("task_closed", `Task is already ${task.state}`)
     if (task.state === "waiting_decision") throw new RoomError("task_waiting_decision", "Task is waiting for a human decision; wait for the resolution before reporting again")
+    if (task.state === "review") throw new RoomError("task_in_review", "Task is waiting for the manager's review; do not report again until it is approved or sent back")
     const text = input.text?.trim()
     if (!text) throw new RoomError("empty_report", "Report text is required")
     const now = this.now()
@@ -1071,6 +1135,7 @@ export class RoomService {
     if (task.reviewRound >= this.policy.maxReviewRounds) {
       throw new RoomError("review_limit", "Automatic rework limit reached; escalate to the human with room_decision_request")
     }
+    const previousState = task.state
     this.store.run(
       "UPDATE tasks SET state = 'assigned', review_round = review_round + 1, attempt_count = attempt_count + 1, updated_at = ? WHERE id = ?",
       now,
@@ -1089,6 +1154,16 @@ export class RoomService {
       depth: 1,
       passive: worker.leftAt !== null,
     })
+    if (sent.deliveries.queued === 0) {
+      this.store.run(
+        "UPDATE tasks SET state = ?, review_round = MAX(review_round - 1, 0), attempt_count = MAX(attempt_count - 1, 1), updated_at = ? WHERE id = ?",
+        previousState,
+        this.now(),
+        task.id,
+      )
+      const reason = sent.deliveries.skipped[0]?.reason ?? "wake_skipped"
+      throw new RoomError("wake_failed", `Worker was not woken (${reason}); rework was not sent`)
+    }
     return { task: this.getTaskRow(task.id), message: sent.message, deliveries: sent.deliveries }
   }
 
@@ -1150,6 +1225,7 @@ export class RoomService {
     for (const tid of taskIds) {
       const t = this.getTaskRow(tid)
       if (t.roomId !== input.roomId) throw new RoomError("task_room_mismatch", "Decision references a task in another room")
+      if (["done", "failed", "cancelled"].includes(t.state)) throw new RoomError("task_closed", `Decision cannot reference a task that is already ${t.state}`)
     }
     const blockingScope = input.blockingScope ?? (isPlayerTest && taskIds.length > 0 ? "task" : "none")
     const id = this.id("dec")
@@ -1230,6 +1306,9 @@ export class RoomService {
     resolvedBy?: string
   }): Promise<{ decision: DecisionRequest; resolution: DecisionResolution; duplicate: boolean; deliveries: { queued: number; skipped: Array<{ memberId: ID; reason: string }> } }> {
     if (!input.idempotencyKey) throw new RoomError("idempotency_required", "idempotencyKey is required")
+    if (!["select_option", "reject", "new_instruction", "continue"].includes(input.kind)) {
+      throw new RoomError("invalid_resolution_kind", `Unsupported resolution kind: ${String(input.kind)}`)
+    }
     const existing = this.store.get("SELECT * FROM resolutions WHERE idempotency_key = ?", input.idempotencyKey)
     if (existing) {
       const resolution = this.mapResolution(existing)
@@ -1275,15 +1354,23 @@ export class RoomService {
       for (const tid of decision.taskIds) {
         const t = this.getTaskRow(tid)
         if (t.state === "waiting_decision" && newTaskState) {
+          const otherPending = this.store.get(
+            "SELECT COUNT(*) AS c FROM decisions WHERE run_id = ? AND state = 'pending' AND task_ids LIKE ?",
+            decision.runId,
+            `%"${t.id}"%`,
+          ) as any
+          if (Number(otherPending?.c ?? 0) > 0) continue
           this.store.run("UPDATE tasks SET state = ?, updated_at = ? WHERE id = ?", newTaskState, now, t.id)
           if (newTaskState === "assigned") resumed.push({ taskId: t.id, workerId: t.assignedToMemberId })
         }
       }
-      if (decision.blockingScope === "room") {
-        const pendingElsewhere = this.store.get("SELECT COUNT(*) AS c FROM decisions WHERE run_id = ? AND state = 'pending'", decision.runId) as any
-        if (Number(pendingElsewhere?.c ?? 0) === 0) {
-          this.store.run("UPDATE runs SET state = 'running', updated_at = ? WHERE id = ? AND state = 'waiting_decision'", now, decision.runId)
-        }
+      // Recompute room-level blocking uniformly: only resume when no pending decisions remain.
+      const pendingElsewhere = this.store.get(
+        "SELECT COUNT(*) AS c FROM decisions WHERE run_id = ? AND state = 'pending' AND blocking_scope = 'room'",
+        decision.runId,
+      ) as any
+      if (Number(pendingElsewhere?.c ?? 0) === 0) {
+        this.store.run("UPDATE runs SET state = 'running', updated_at = ? WHERE id = ? AND state = 'waiting_decision'", now, decision.runId)
       }
     })
     const chosen = decision.options.find((o) => o.id === selected)
@@ -1398,7 +1485,7 @@ export class RoomService {
     return this.store.all("SELECT * FROM artifacts WHERE room_id = ? ORDER BY created_at DESC", roomId).map((r) => this.mapArtifact(r))
   }
 
-  readArtifact(input: { artifactId: ID; memberId: ID; offset?: number; limit?: number }): { artifact: Artifact; offset: number; totalBytes: number; text: string; encoding: "utf8" | "base64" } {
+  readArtifact(input: { artifactId: ID; memberId: ID; offset?: number; limit?: number }): { artifact: Artifact; offset: number; totalBytes: number; nextOffset: number; text: string; encoding: "utf8" | "base64" } {
     const row = this.store.get("SELECT * FROM artifacts WHERE id = ?", input.artifactId)
     if (!row) throw new RoomError("artifact_not_found", "Artifact not found")
     const artifact = this.mapArtifact(row)
@@ -1406,14 +1493,19 @@ export class RoomService {
     const blobPath = join(this.artifactsDir, "blobs", artifact.sha256)
     if (!existsSync(blobPath)) throw new RoomError("artifact_blob_missing", "Artifact blob is missing")
     const bytes = readFileSync(blobPath)
-    const offset = Math.max(0, Math.floor(input.offset ?? 0))
+    const offset = Math.min(Math.max(0, Math.floor(input.offset ?? 0)), bytes.length)
     const limit = Math.min(Math.max(1, Math.floor(input.limit ?? 8192)), 65536)
-    const slice = bytes.subarray(offset, offset + limit)
     const looksText = !artifact.mimeType.startsWith("image/") && !artifact.mimeType.startsWith("audio/") && !artifact.mimeType.startsWith("video/") && artifact.mimeType !== "application/octet-stream"
+    let end = Math.min(bytes.length, offset + limit)
     if (looksText) {
-      return { artifact, offset, totalBytes: bytes.length, text: slice.toString("utf8"), encoding: "utf8" }
+      // Never split a multi-byte UTF-8 character at the chunk boundary.
+      while (end > offset && end < bytes.length && (bytes[end] & 0xc0) === 0x80) end--
     }
-    return { artifact, offset, totalBytes: bytes.length, text: slice.toString("base64"), encoding: "base64" }
+    const slice = bytes.subarray(offset, end)
+    if (looksText) {
+      return { artifact, offset, totalBytes: bytes.length, nextOffset: end, text: slice.toString("utf8"), encoding: "utf8" }
+    }
+    return { artifact, offset, totalBytes: bytes.length, nextOffset: end, text: slice.toString("base64"), encoding: "base64" }
   }
 
   // ---------- views for GUI / RPC ----------

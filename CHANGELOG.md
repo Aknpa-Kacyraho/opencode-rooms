@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.2.3
+
+### Reliability / state machine audit fixes
+- Dispatch write-back is conditional on `state='queued'` so a concurrent cancel/remove cannot revive a delivery; delivery rows now persist `run_id` and refunds bind to the exact run.
+- Pending/concurrency limits count admitted deliveries again (real queuing limit works).
+- Chain identity is inherited from the member's latest delivered wake when a tool call omits `parentMessageId`, so agents cannot reset chain depth/budget by starting a new chain; default `maxChainWakes` is 6.
+- Cancelled/completed runs are terminal: automatic operations cannot silently create a fresh run; `pauseRun`/`resumeRun`/`addBudget` reject closed runs.
+- `startRun` validates policy integers and bounds; `addBudget` requires positive integer and respects pending room-level decisions.
+- Review rework rolls back task state if the worker wake fails; review-state tasks reject further reports; decisions reject terminal task ids and unknown resolution kinds.
+- Adding a new Manager reparents existing workers and switches the room to managed mode.
+- Resolving a room-level decision re-checks remaining room-blocking decisions; task-level blockers are kept `waiting_decision` if another pending decision still references them.
+- Native inbox cancellation refunds the original run's budget; `transaction()` no longer gets stuck if `BEGIN IMMEDIATE` fails.
+- Artifact text reads no longer split UTF-8 characters; `nextOffset` is returned.
+- `room_decision_request` passes through omitted `blockingScope` so player_test default task blocking works.
+
+### GUI audit fixes / redesign
+- Rooms panel is now compact (width 340, sidebar 112, `wide` removed); member/candidate lists are compact rows with 24px avatars, dot+text status, subtle `surface-2` backgrounds, no full-width buttons, and inline `设为 Manager / 移出 / ＋ 加入` buttons.
+- Single drag target at the bottom of the candidates section ("拖入会话以加入房间"); member removal is button-only.
+- Fixed: decision jump now lands on the 待决策 tab; refresh race guarded by sequence; stale selected targets cleaned; send in-flight guard and editor kept if changed; passive mode clears targets and is honored; test terminal re-run closes the old PTY; exited terminal stays mounted with exit code; test launch buttons only visible while pending; active terminals cleaned up when a decision leaves pending.
+- `currentDirectory` comes from panel props; `downgradeHeadings` skips fenced code blocks; `allMembers` uses set equality; optional `adminToken` option is sent with RPC; first overview failure no longer causes notification storms; removed dead `rpc.rooms.changed` subscription; Memo version includes full data signature.
+
 ## 0.2.2
 
 ### Fixed / changed (GUI)

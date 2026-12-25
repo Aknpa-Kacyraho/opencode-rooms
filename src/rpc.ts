@@ -20,7 +20,7 @@ export const RoomsRpc = Rpc.define({
     createRoom: {
       input: {
         type: "object",
-        properties: { name: str, mode: str, objective: str, token: str },
+        properties: { name: str, mode: { type: "string", enum: ["flat", "managed"] }, objective: str, token: str },
         required: ["name"],
         additionalProperties: false,
       },
@@ -29,7 +29,7 @@ export const RoomsRpc = Rpc.define({
     addMember: {
       input: {
         type: "object",
-        properties: { roomId: str, sessionId: str, name: str, role: str, directory: str, runtime: str, token: str },
+        properties: { roomId: str, sessionId: str, name: str, role: { type: "string", enum: ["manager", "worker", "observer"] }, directory: str, runtime: str, token: str },
         required: ["roomId", "sessionId"],
         additionalProperties: false,
       },
@@ -86,7 +86,7 @@ export const RoomsRpc = Rpc.define({
         type: "object",
         properties: {
           decisionId: str,
-          kind: str,
+          kind: { type: "string", enum: ["select_option", "reject", "new_instruction", "continue"] },
           selectedOptionId: str,
           instruction: str,
           idempotencyKey: str,
