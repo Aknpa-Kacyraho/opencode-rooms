@@ -866,7 +866,7 @@ export default plugin.defineWindow((ctx: Any) => {
                     key: `copy-${m.id}`,
                     text: "复制",
                     size: "small",
-                    variant: "ghost",
+                    variant: "outline",
                     help: "复制这条消息的完整原文",
                     onPress: view.Handler(() => copyMessage(String(m.text ?? ""))),
                   }),
@@ -875,7 +875,7 @@ export default plugin.defineWindow((ctx: Any) => {
                         key: `cont-${m.id}`,
                         text: "继续",
                         size: "small",
-                        variant: "ghost",
+                        variant: "outline",
                         help: `唤醒 ${senderMember.name} 继续刚才承诺的下一步`,
                         onPress: view.Handler(() => continueMember(senderMember.id, senderMember.name)),
                       })
@@ -890,7 +890,7 @@ export default plugin.defineWindow((ctx: Any) => {
                     key: `expand-${m.id}`,
                     text: showFull ? "收起" : `展开全文 · ${fullText.length} 字`,
                     size: "small",
-                    variant: "ghost",
+                    variant: "outline",
                     onPress: () => {
                       expandedMessages = { ...expandedMessages, [m.id]: !showFull }
                       bump()
@@ -913,14 +913,31 @@ export default plugin.defineWindow((ctx: Any) => {
         ui.text("发给：", { size: 11, color: "text-weak" }),
         ...members.map((m: Any) => {
           const st = memberStatus(m)
-          return ui.button({
-            key: `target-${m.id}`,
-            text: `@${m.name}${st.busy ? " ●" : ""}`,
-            size: "small",
-            variant: selectedTargets[m.id] ? "primary" : "outline",
-            help: `${st.label} · ${st.detail} · 工作区：${m.agent?.directory ?? "未记录工作区"}`,
-            onPress: () => { passiveNote = false; selectedTargets = { ...selectedTargets, [m.id]: !selectedTargets[m.id] }; bump() },
-          })
+          const selected = !!selectedTargets[m.id]
+          return ui.box(
+            {
+              key: `target-${m.id}`,
+              px: 8,
+              py: 4,
+              radius: 12,
+              border: selected ? "accent" : "border-weak",
+              borderWidth: 1,
+              fill: selected ? "accent-subtle" : "surface-2",
+              cursor: "pointer",
+              help: `${st.label} · ${st.detail} · 工作区：${m.agent?.directory ?? "未记录工作区"}`,
+              onPress: view.Handler(() => {
+                passiveNote = false
+                selectedTargets = { ...selectedTargets, [m.id]: !selectedTargets[m.id] }
+                bump()
+              }),
+            },
+            [
+              ui.row({ gap: 4, align: "center" }, [
+                st.busy ? ui.text("●", { size: 9, color: "status-success" }) : null,
+                ui.text(`@${m.name}`, { size: 11, weight: selected ? "semibold" : "regular", color: selected ? "text-strong" : "text-base" }),
+              ]),
+            ],
+          )
         }),
         allTo.length === 0
           ? ui.text(passiveNote ? "仅记录" : "默认 @所有人", { size: 11, color: passiveNote ? "text-weak" : "status-success", truncate: true })
@@ -1256,6 +1273,9 @@ export default plugin.defineWindow((ctx: Any) => {
     const room = state?.room
     const run = state?.run
     if (!room) return null
+    const directories = Array.from(
+      new Set((state?.members ?? []).map((m: Any) => m.agent?.directory).filter((d: Any) => typeof d === "string" && d.length > 0) as string[]),
+    )
     const autoOn = run?.state === "running"
     const waiting = run?.state === "waiting_decision"
     const autoLabel = !run ? "自动唤醒：关" : autoOn ? "自动唤醒：开" : waiting ? "待你决策" : run.state === "budget_exhausted" ? "自动唤醒：预算暂停" : "自动唤醒：关"
@@ -1281,6 +1301,9 @@ export default plugin.defineWindow((ctx: Any) => {
       ui.row({ w: "full", gap: 8, align: "center" }, [
         ui.text(room.name, { size: 15, weight: "semibold", grow: 1, truncate: true }),
         ui.badge({ text: room.mode === "managed" ? "管理模式" : "自由模式", variant: room.mode === "managed" ? "accent" : "neutral" }),
+        directories.length > 1
+          ? ui.text(`⚠ ${directories.length} 个工作区`, { size: 10, color: "status-warning", help: directories.join("\n") })
+          : null,
         ui.button({
           text: autoLabel,
           size: "small",
@@ -1297,7 +1320,7 @@ export default plugin.defineWindow((ctx: Any) => {
               {
                 key: `mst-${m.id}`,
                 cursor: "pointer",
-                help: `${m.name} · ${st.label}${st.detail ? ` · ${st.detail}` : ""}`,
+                help: `${m.name} · ${st.label}${st.detail ? ` · ${st.detail}` : ""} · 工作区：${m.agent?.directory ?? "未记录"}`,
                 onPress: view.Handler(() => openSession(m.agent?.sessionId)),
               },
               [

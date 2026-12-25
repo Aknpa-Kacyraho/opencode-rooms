@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.2.10
+
+### UI clarity & workspace/version alignment
+- Text action buttons (`展开全文`, `复制`, `继续`) now use the outlined button style with a visible border/fill instead of transparent ghost text.
+- @ target pills are custom chips with a subtle fill; a working member now shows a **green dot** before the name (fixed: the dot was baked into button text and always black).
+- Room header shows a `⚠ N 个工作区` warning (with full directory list on hover) when members belong to different workspace directories; member-status tooltips include the workspace.
+- System briefing adds a rule: before working/testing, members must confirm they are on the same workspace / build copy / version; report mismatches to the Manager or via room_decision_request / room_test_request instead of assuming.
+
 ## 0.2.9
 
 ### Chat noise reduction and attention (GPT polish review)

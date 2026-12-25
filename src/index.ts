@@ -625,6 +625,7 @@ export default Plugin.define({
         "- Managed room: Manager assigns via room_task_assign, reviews completed reports via room_task_review (approve/rework/cancel), escalates with room_decision_request (2+ options + recommendation) before ending its turn. Workers report via room_task_report and never call room_decision_request. Flat room (no Manager): any member may call room_decision_request.",
         "- If the user must play/look/listen/test manually, MUST call room_test_request with steps and a prepared one-click launch; never just ask in chat.",
         "- NEVER end your turn with a promise or plan to do work later ('接下来做/马上继续/下一步…') without executing it. Either do the next step now in this same turn, or if blocked call room_test_request / room_decision_request / report blocked. Do not stop after a passive report while work remains.",
+        "- Before starting or testing, confirm every member works on the same agreed workspace / build copy / version (check room_members workspaces and recent reports). If someone is on a different version or copy, do not assume they match: report the mismatch to the Manager or call room_decision_request / room_test_request so the human can align the target version.",
         "- Artifacts are references only: room_artifact_list / room_artifact_read on demand.",
       )
       return lines.join("\n")
