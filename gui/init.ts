@@ -119,6 +119,7 @@ export default plugin.defineWindow((ctx: Any) => {
   let confirmArchiveId = ""
   let confirmDeleteId = ""
   let showAllCandidates = false
+  let expandedMessages: Record<string, boolean> = {}
   let refreshSeq = 0
   let currentDirectory = ""
   const adminToken = String(ctx.options?.adminToken ?? ctx.options?.token ?? "")
@@ -831,7 +832,11 @@ export default plugin.defineWindow((ctx: Any) => {
       }
 
       const targetNames = allMembers ? [...targetMembers.map((t: Any) => t.name), "所有人"] : targetMembers.map((t: Any) => t.name)
-      const displayText = downgradeHeadings(stripLeadingMentions(m.text, targetNames))
+      const fullText = downgradeHeadings(stripLeadingMentions(m.text, targetNames))
+      const isLong = fullText.length > 800 || String(fullText).split("\n").length > 16
+      const showFull = !!expandedMessages[m.id]
+      const preview = fullText.includes("\n\n") ? fullText.slice(0, 420).replace(/\s+\S*$/, "") : fullText.slice(0, 320).replace(/\s+\S*$/, "")
+      const displayText = isLong && !showFull ? `${preview}\n\n…` : fullText
       const highlights = targetNames.map((n: string) => `@${n}`)
       const avatar = ui.box(
         {
@@ -879,6 +884,20 @@ export default plugin.defineWindow((ctx: Any) => {
               : null,
             notifyLine,
             ui.markdown({ key: `md-${m.id}`, source: displayText, size: "small", selectable: true, highlights: highlights.length ? highlights : undefined }),
+            isLong
+              ? ui.row({ gap: 6, align: "center", w: "full" }, [
+                  ui.button({
+                    key: `expand-${m.id}`,
+                    text: showFull ? "收起" : `展开全文 · ${fullText.length} 字`,
+                    size: "small",
+                    variant: "ghost",
+                    onPress: () => {
+                      expandedMessages = { ...expandedMessages, [m.id]: !showFull }
+                      bump()
+                    },
+                  }),
+                ])
+              : null,
           ]),
         ]),
       )
@@ -1312,8 +1331,19 @@ export default plugin.defineWindow((ctx: Any) => {
       ])
     }
     if (!state) return ui.row({ grow: 1, align: "center", justify: "center", gap: 8 }, [ui.loader(), ui.text("加载房间状态…", { size: 12, color: "text-weak" })])
+    const pendingHere = (state?.decisions ?? []).filter((d: Any) => d.state === "pending").length
     return ui.col({ grow: 1, minH: 0, w: "full", gap: 8, px: 4 }, [
       roomHeader(view),
+      pendingHere > 0 && tab !== "decisions"
+        ? ui.row(
+            { w: "full", px: 10, py: 6, radius: 6, fill: "surface-2", border: "status-warning", borderWidth: 1, gap: 8, align: "center" },
+            [
+              ui.text("●", { size: 10, color: "status-warning" }),
+              ui.text(`${pendingHere} 项等待你处理`, { size: 12, weight: "semibold", color: "text-strong", grow: 1 }),
+              ui.button({ text: "查看", size: "small", variant: "outline", onPress: () => { tab = "decisions"; bump() } }),
+            ],
+          )
+        : null,
       ui.divider(),
       tab === "chat" ? chatTab(view) : tab === "members" ? membersTab(view) : decisionsTab(view),
     ])
@@ -1340,6 +1370,7 @@ export default plugin.defineWindow((ctx: Any) => {
         confirmArchiveId,
         confirmDeleteId,
         showAllCandidates,
+        Object.keys(expandedMessages).filter((k) => expandedMessages[k]).join(","),
         passiveNote,
         sending,
         lastError,

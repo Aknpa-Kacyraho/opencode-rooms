@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.2.9
+
+### Chat noise reduction and attention (GPT polish review)
+- Long messages (>800 chars or >16 lines) are collapsed by default to a ~320–420 char preview with `展开全文 · N 字` / `收起`; expanded state is kept per message id across refreshes; `复制` always copies the full original text.
+- Persistent attention banner at the top of a room when it has pending decisions/tests: `● N 项等待你处理 [查看]` (hidden on the 待决策 tab; clicking opens it).
+- Intentionally not added: automatic unrequested continuation loops (kept explicit `继续` button + briefing rule); independent reading pane (expand + copy covers it without new layout complexity).
+
 ## 0.2.8
 
 ### Chat usability
