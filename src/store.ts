@@ -282,6 +282,14 @@ export class RoomStore {
     migrate("decisions", "stage_revision", "ALTER TABLE decisions ADD COLUMN stage_revision INTEGER")
     migrate("deliveries", "stage_id", "ALTER TABLE deliveries ADD COLUMN stage_id TEXT")
     migrate("deliveries", "stage_revision", "ALTER TABLE deliveries ADD COLUMN stage_revision INTEGER")
+    // v0.3.4: raise the old overly strict default concurrency (2) and auto-wake budget (8)
+    // on existing active runs so a Manager can dispatch work to all Workers at once.
+    db.exec(`
+      UPDATE runs SET max_concurrent_wakes = 12
+      WHERE max_concurrent_wakes = 2 AND state IN ('running','paused','waiting_decision');
+      UPDATE runs SET max_auto_wakes = 30
+      WHERE max_auto_wakes = 8 AND state IN ('running','paused','waiting_decision');
+    `)
     db.exec("CREATE INDEX IF NOT EXISTS idx_tasks_stage ON tasks(stage_id, iteration)")
     return store
   }

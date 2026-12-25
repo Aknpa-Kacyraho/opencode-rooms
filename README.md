@@ -1,37 +1,35 @@
-**English** | [简体中文](README.zh-CN.md)
-
 # opencode-rooms
 
-Brings multiple real sessions on the same OpenCode server together into a "room" to collaborate: group chat, targeted @, Manager / Worker division of labor, stage goals and an acceptance loop, an inbox of decisions awaiting you, one-click player-test launch, and on-demand artifact sharing. Ordinary messages are only stored in the database and are never secretly injected into other sessions' context or waste tokens.
+把同一个 OpenCode 服务器上的多个真实会话放进「房间」里协作：群聊、定向 @、Manager / Worker 分工、阶段目标与验收闭环、待你决定的收件箱、玩家测试一键启动、按需共享产物。普通消息只落库，不会偷偷塞进其他会话的上下文、浪费 token。
 
-Supported environment: **OpenCode V2 / Desktop 2.6.7** (plugin API 2.6.7, Desktop GUI contract 1.22). Currently only the OpenCode runtime is supported; external agent adapters (Codex / Gemini, etc.) are reserved in the data model but not yet implemented.
+适用环境：**OpenCode V2 / Desktop 2.6.7**（插件 API 2.6.7，Desktop GUI contract 1.22）。目前只支持 OpenCode 运行时；外部 Agent 适配器（Codex / Gemini 等）已在数据模型预留，尚未实现。
 
-## Features
+## 功能
 
-- **Rooms**: free mode (equal group chat) or managed mode (experimental: currently only a single layer with 1 Manager + N Workers; multiple Managers / multi-level management are not yet implemented); any member can be set as Manager at any time to switch modes.
-- **Messages**: messages you send default to **@all** (all members are woken and respond); you can also @ a specific person, or switch to "Record only" to wake no one. Agents can only target a single member with @ and cannot @all, to prevent spam.
-- **Real @ notifications**: mentioned members have a separate `Notify @xxx` line on the message (clickable to jump to the session); `@name` in body text does not pose as a notification.
-- **Layered management**:
-  - By default, a Worker's completion report wakes the Manager; the Manager reviews with `room_task_review` (approve / send back for rework / cancel)
-  - When a human decision is needed, the Manager submits a decision card with options and a recommendation via `room_decision_request`; in a free room without a Manager, any member can submit directly
-  - While waiting for your decision, zero model calls are made and no process is suspended; your choice wakes the submitter
-  - **Exit management**: "Exit management" on the Members page or "Revoke management" on the Manager row revokes all Managers' management permissions, clears reporting relationships, and returns to free mode; in-progress tasks, ordinary pending decisions, and undelivered automatic wakeups are canceled (pending player tests are kept), while history is preserved
-  - **Manager stall fallback**: if more than 3 minutes pass after a Worker reports blocked / completed and the Manager still takes no action, a "Task stalled" pending decision is automatically generated to remind you (you can "Wake Manager to continue" or "Got it, handle later"), preventing everyone from silently resting. If the Manager's wakeup is still queued or was just delivered, no false alarm is raised; if this round's budget is exhausted, an "Auto-wake budget exhausted" pending decision is generated immediately (add 50 more and continue / stop here for now)
-- **Stage Orchestrator**:
-  - The user gives only one stage goal (such as "a complete Phase 1 demo"); the Manager submits verifiable acceptance criteria with `room_stage_plan`, then breaks down tasks and assigns them to Workers
-  - Worker reports → Manager reviews → after all tasks are wrapped up, the Manager must perform a unified integration check and submit the result with `room_stage_check` (each acceptance criterion must provide evidenceRefs that actually exist in this room)
-  - **Pass**: the plugin atomically generates a "Stage acceptance" pending decision (confirm acceptance / request further changes); only after you confirm does it become accepted and end the current Run; it never automatically starts the next stage
-  - **Fail**: enters the next iteration and continues assigning work; **Blocked**: does not consume an iteration, handles the block first
-  - **Auto-relay**: after the Manager ends its turn (the `experimental.idle` hook) or after a Worker report / budget recovery / manual decision / Manager change / Run start, the plugin computes the next obligation from structured state (plan / assign tasks / review / handle blocks / stage check) and wakes the Manager; there is also a low-frequency 30-second safety fallback (only relays when `session.get` confirms the Manager is idle); if the same state gets 2 consecutive automatic wakeups with no substantive progress, it stops and generates a "Manager no progress" pending decision (changing the Manager does not reset the counter)
-  - The iteration limit defaults to 5 rounds; reaching the limit generates a "Stage iteration limit reached" pending decision, where you can add 1 round or pause automatic progression (the stage card at the top of "Decisions" on the Members page offers "Continue automatic progression"); while a stage is awaiting acceptance, tasks, acceptance criteria, and artifact publishing are frozen
-- **Player-test loop**: when any member needs you to play / look / listen / manually confirm, it must submit a "Pending player test" card via `room_test_request`, specifying the goal, preparation, steps, expectations, and a ready launch method (command / URL / file). In the GUI, clicking "Start test" runs the command directly in the embedded terminal, and only clicking "Pass / Issue" wakes the AI to continue.
-- **Budgets and loop prevention**: each run defaults to 8 automatic wakeups (1 reserved for the Manager), a single task chain has at most 3 levels / 6 wakeups, a single Worker has one active task, and rework is capped at 2 rounds; quota and pause are controlled by a single "Auto-wake" button in the room header.
-- **Token saving**: ordinary sessions that are not room members cannot see any `room_*` tools; members only see tools available for their role (Workers cannot see assign/review/decision tools); the system brief keeps only minimal rules and no longer injects dynamic information such as member lists, workspace paths, or budget counts every time (instead, query on demand with `room_members` / `room_tasks`).
-- **Artifact sharing (tools/RPC)**: content-addressed (sha256) snapshots; messages carry only references; chunked reads on demand; publishing wakes no one. The GUI has no separate artifacts page for now, to avoid redundant UI.
-- **Chat room UI**: consecutive messages grouped, avatars, bold senders, highlighted notification lines, auto-follow bottom / one-click back to bottom, background refresh, decision badges, Toast + desktop notifications.
-- **Auditable delivery**: every wakeup records `deliveries` (`human_manual` / `human_decision` / `auto:manager` / `auto:worker`), with status updated precisely from native `session.inbox.delivered` events.
+- **房间**：自由模式（平等群聊）或管理模式（实验性：当前仅单层 1 个 Manager + N 个 Worker，多 Manager / 多级管理尚未实现）；可随时把成员设为 Manager 转换模式。
+- **消息**：你发的消息默认 **@所有人**（所有成员都会被唤醒并回应）；也可以只 @ 某人，或切到「仅记录」不唤醒任何人。Agent 之间只能定向 @ 单个成员，不能 @所有人，防止刷屏。
+- **真实 @ 通知**：被通知的成员在消息上有独立的 `通知 @xxx` 行（可点击跳转会话）；正文里的 `@名字` 不会冒充通知。
+- **分层管理**：
+  - Worker 完成汇报默认唤醒 Manager；Manager 用 `room_task_review` 审核（通过 / 打回重做 / 取消）
+  - 需要人类决定时 Manager 用 `room_decision_request` 提交带选项和推荐的决策卡；没有 Manager 的自由房间任何成员都可直接提交
+  - 等待你决定时零模型调用、不挂起进程；你的选择会唤醒提交者
+  - **退出管理**：成员页「退出管理」或 Manager 行的「取消管理权」会取消所有 Manager 的管理权限、清空汇报关系并退回自由模式；进行中的任务、普通待决策与未投递自动唤醒会被取消（待玩家测试保留），历史记录保留
+  - **Manager 停滞兜底**：Worker 上报 blocked / completed 后超过 3 分钟 Manager 仍无动作，自动生成一条「任务停滞」待决策提醒你（可「唤醒 Manager 继续处理」或「我知道了，稍后处理」），避免全员静默休息。Manager 的唤醒仍在排队或刚送达时不会误报；若本轮预算耗尽，会立刻生成「自动唤醒预算耗尽」待决策（追加 50 次并继续 / 先停在这里）
+- **阶段闭环（Stage Orchestrator）**：
+  - 用户只给一个阶段目标（如“完整的第一阶段 demo”）；Manager 用 `room_stage_plan` 提交可验证验收标准，再拆任务派给 Worker
+  - Worker 汇报 → Manager 审核 → 所有任务收尾后 Manager 必须做统一集成检查并用 `room_stage_check` 提交结果（每项验收标准需给出本房间真实存在的 evidenceRefs）
+  - **通过**：插件原子生成「阶段验收」待决策（确认验收 / 要求继续修改），只有你确认才进入已验收并结束本轮 Run；不会自动开始下一阶段
+  - **未通过**：进入下一轮迭代继续派活；**阻塞**：不消耗迭代，先处理阻塞
+  - **自动接力**：Manager 结束回合（`experimental.idle` hook）或 Worker 汇报 / 预算恢复 / 人工决策 / 更换 Manager / 启动 Run 后，插件按结构化状态计算下一步义务（规划 / 派任务 / 审核 / 处理阻塞 / 阶段检查）并唤醒 Manager；另有 30 秒低频安全兜底（`session.get` 确认 Manager 空闲时才接力）；同一状态连续 2 次自动唤醒无实质进展即停止并生成「Manager 连续无进展」待决策（更换 Manager 不会清空计数）
+  - 迭代上限默认 5 轮；达到上限生成「阶段迭代达到上限」待决策，可追加 1 轮或暂停自动推进（成员页「待决策」顶部阶段卡片可「继续自动推进」）；阶段等待验收期间冻结任务、验收标准与产物发布
+- **玩家测试闭环**：任何成员在需要你试玩 / 看 / 听 / 手动确认时必须用 `room_test_request` 提交「待玩家测试」卡片，写明目标、准备、步骤、预期和准备好的启动方式（命令 / URL / 文件）。GUI 里点「开始测试」可直接在内嵌终端运行命令，点「通过 / 有问题」才唤醒 AI 继续。
+- **预算与防循环**：每轮运行默认 30 次自动唤醒（预留 1 次给 Manager），房间并发唤醒上限默认 12（可同时启动 7+ 个 Worker），单任务链最多 3 层 / 6 次唤醒，单 Worker 单活动任务，返工最多 2 轮；额度和暂停由房间头部的一个「自动唤醒」按钮控制。
+- **省 token**：非房间成员的普通会话看不到任何 `room_*` 工具；成员只看到自己角色能用的工具（Worker 看不到指派/审核/决策工具）；系统简报只保留最小规则，不再每次注入成员名单、工作区路径、预算计数等动态信息（改为按需 `room_members` / `room_tasks` 查询）。
+- **产物共享（工具/RPC）**：内容寻址（sha256）快照，消息只带引用；按需分片读取，发布不唤醒任何人。GUI 暂不单设产物页，避免界面冗余。
+- **聊天室 UI**：连续消息合组、头像、加粗发送者、通知行高亮、自动跟随底部 / 一键回到底部、后台刷新、待决策角标、Toast + 桌面通知。
+- **投递可审计**：每次唤醒记录 `deliveries`（`human_manual` / `human_decision` / `auto:manager` / `auto:worker`），以原生 `session.inbox.delivered` 事件精确更新状态。
 
-## Installation
+## 安装
 
 ```bash
 git clone https://github.com/Aknpa-Kacyraho/opencode-rooms.git
@@ -39,7 +37,7 @@ cd opencode-rooms
 npm install
 ```
 
-Then add the local plugin in the OpenCode configuration `opencode.jsonc` (global `~/.config/opencode/opencode.jsonc` or project configuration):
+然后在 OpenCode 配置 `opencode.jsonc`（全局 `~/.config/opencode/opencode.jsonc` 或项目配置）里加入本地插件：
 
 ```jsonc
 {
@@ -55,102 +53,102 @@ Then add the local plugin in the OpenCode configuration `opencode.jsonc` (global
 }
 ```
 
-> Windows path example: `"package": "D:/Works/opencode-rooms"`.
+> Windows 路径示例：`"package": "D:/Works/opencode-rooms"`。
 
-After restarting or reloading OpenCode Desktop, allow the following in the plugin confirmation dialog:
+重启或重载 OpenCode Desktop 后，在插件确认弹窗里允许：
 
-- `server-rpc` (calls the plugin's own RPC)
-- `terminal` (only used by "Start test" to run AI-prepared test commands in the panel's embedded terminal; if denied, it automatically falls back to copying the command)
-- `process` (only used by "Open file" to launch test programs/executables outside the workspace; if denied, it falls back to locating in the file manager or copying the path)
+- `server-rpc`（调用插件自己的 RPC）
+- `terminal`（仅用于「开始测试」时在面板内嵌终端运行 AI 准备好的测试命令；拒绝后会自动降级为复制命令）
+- `process`（仅用于「打开文件」时启动工作区外的测试程序/可执行文件；拒绝后降级为在文件管理器中定位或复制路径）
 
-Then open any session and open **Rooms** in the sidebar tab, or use the `/rooms` command.
+然后打开任意会话，在侧栏标签里打开 **Rooms**，或使用 `/rooms` 命令。
 
-## Usage
+## 使用
 
-1. **Create a room**: enter the room name on the left, and choose free / managed mode.
-2. **Add members**: on the "Members" page click "Add", or drag sessions from the list into the room. In a managed room, the first member added automatically becomes Manager; in a free room you can click "Set as Manager" on anyone at any time.
-3. **Auto-wake button** (the only switch in the room header):
-   - Off: click to start the current round's run
-   - On: click to pause new automatic wakeups and task assignments
-   - Budget paused: click to add quota and resume
-   - Awaiting your decision: go to the "Decisions" page to handle it first
-4. **Group chat**: send without selecting an @ target = send to everyone; you can also click to select specific members; or enable "Record only (no wake)".
-5. **Decisions / Pending player tests**: the "Decisions" button at the top of the room jumps there; cards support choosing an option, continuing with the recommendation, or rejecting; test cards support one-click launch in the embedded terminal.
-6. **Click to jump**: message senders, @ names in notifications, member names, and candidate session names are all clickable to open the corresponding session.
+1. **创建房间**：左侧填房间名，选择自由 / 管理模式。
+2. **加入成员**：在「成员」页点「加入」，或把会话从列表拖入。管理房间第一个加入的成员自动成为 Manager；自由房间可随时对某人点「设为 Manager」。
+3. **自动唤醒按钮**（房间头部唯一开关）：
+   - 关：点一下开始本轮运行
+   - 开：点一下暂停新的自动唤醒与任务指派
+   - 预算暂停：点一下追加额度并恢复
+   - 待你决策：先去「待决策」页处理
+4. **群聊**：不选 @ 目标直接发 = 发给所有人；也可以点选特定成员；或开启「仅记录（不唤醒）」。
+5. **待决策 / 待玩家测试**：房间顶部「待决策」按钮可跳转；卡片支持选择选项、按推荐继续、拒绝；测试卡片支持内嵌终端一键启动。
+6. **点击跳转**：消息发送者、通知里的 @ 名字、成员名、候选会话名都可点击打开对应会话。
 
-### Recommended Workflow for Managed Mode
+### 管理模式建议流程
 
-1. Create a managed room and add 3 sessions: the first automatically becomes Manager, the rest Workers.
-2. Tell the Manager the goal in its own session (for example, "I want a complete Phase 1 demo"); it receives the system brief and knows its role, member list, memberId, workspace, and current stage.
-3. The Manager submits the goal and verifiable acceptance criteria with `room_stage_plan`; the system automatically creates/resumes the current round's Run.
-4. The Manager assigns tasks with `room_task_assign` (writing goals, acceptance criteria, allowed scope, and prohibitions).
-5. Workers execute and report with `room_task_report`; completed / blocked / decision_needed wakes the Manager. The Manager reviews with `room_task_review` and asks you with `room_decision_request`.
-6. After all tasks are wrapped up, the plugin automatically relays a reminder to the Manager to do a unified integration check; the Manager submits the result with `room_stage_check(verdict, criteriaResults, evidenceRefs, integrationSummary, stageRevision)`.
-7. On pass, you see a stage acceptance card in "Decisions" (with a stage progress card at the top); click "Confirm acceptance" to end the round, or "Request further changes" to enter the next round. When you need to verify on the real machine, any member can submit directly with `room_test_request`.
+1. 建管理房间，把 3 个会话加入：第一个自动 Manager，其余 Worker。
+2. 在 Manager 自己的会话里告诉它目标（例如“我要完整的第一阶段 demo”）；它会收到系统简报，知道自己的角色、成员名单、memberId、工作区和当前阶段。
+3. Manager 用 `room_stage_plan` 提交目标与可验证验收标准；系统自动建/接本轮 Run。
+4. Manager 用 `room_task_assign` 分派任务（写入目标、验收标准、允许范围、禁止事项）。
+5. Worker 执行并 `room_task_report` 汇报；完成 / 阻塞 / 需要决策会唤醒 Manager。Manager 用 `room_task_review` 审核、`room_decision_request` 询问你。
+6. 所有任务收尾后，插件自动接力提醒 Manager 做统一集成检查；Manager 用 `room_stage_check(verdict, criteriaResults, evidenceRefs, integrationSummary, stageRevision)` 提交结果。
+7. 通过时你在「待决策」看到阶段验收卡片（顶部有阶段进度卡），点「确认验收」结束本轮，或点「要求继续修改」进入下一轮。需要你实机验证时，任何成员都可以 `room_test_request` 直接提交。
 
-## Tools (`room_*` namespace, permission action: `rooms`)
+## 工具（`room_*` 命名空间，权限 action：`rooms`）
 
-| Tool | Purpose |
+| 工具 | 作用 |
 | --- | --- |
-| `room_list` | List the rooms you have joined and your role |
-| `room_members` | Room members, roles, workspaces, and running status |
-| `room_read` | Read room message history on demand |
-| `room_send` | Send a message; `targetMemberIds` specifies members to wake (agents: at most one per call) |
-| `room_status` | Passive progress update; wakes no one |
-| `room_tasks` / `room_task_get` | View tasks, reports, and current stage / most recent stage check |
-| `room_task_assign` | Manager assigns a task (notifies the Manager on completion by default) |
-| `room_task_report` | Worker report: progress / checkpoint / completed / blocked / decision_needed / critical_incident |
-| `room_task_review` | Manager review: approve / rework / cancel |
-| `room_stage_plan` | Root Manager creates/plans a stage: submit the goal and verifiable acceptance criteria (frozen once execution starts) |
-| `room_stage_check` | Root Manager submits the unified integration check: pass / fail / blocked + evidence for each acceptance criterion and `stageRevision`; pass atomically generates the human acceptance decision |
-| `room_decision_request` | Submit a human decision (requires a Manager, or a free room without a Manager) |
-| `room_test_request` | Submit a player test request (any member, including Workers in a managed room) |
-| `room_decision_read` | Read decisions and results |
-| `room_artifact_publish` / `room_artifact_list` / `room_artifact_read` | Publish / list / read shared artifacts in chunks on demand |
+| `room_list` | 列出你加入的房间和角色 |
+| `room_members` | 房间成员、角色、工作区、运行状态 |
+| `room_read` | 按需读取房间消息历史 |
+| `room_send` | 发消息；`targetMemberIds` 指定被唤醒成员（Agent 每次最多一个） |
+| `room_status` | 被动进度更新，不唤醒任何人 |
+| `room_tasks` / `room_task_get` | 查看任务、汇报与当前阶段 / 最近阶段检查 |
+| `room_task_assign` | Manager 指派任务（默认完成后通知 Manager） |
+| `room_task_report` | Worker 汇报：progress / checkpoint / completed / blocked / decision_needed / critical_incident |
+| `room_task_review` | Manager 审核：approve / rework / cancel |
+| `room_stage_plan` | 根 Manager 创建/规划阶段：提交目标与可验证验收标准（执行开始后冻结） |
+| `room_stage_check` | 根 Manager 提交统一集成检查：pass / fail / blocked + 每项验收证据与 `stageRevision`；pass 原子生成人工验收决策 |
+| `room_decision_request` | 提交人类决策（需要 Manager 或自由房间无 Manager） |
+| `room_test_request` | 提交玩家测试请求（任何成员，包括管理房间的 Worker） |
+| `room_decision_read` | 读取决策与结果 |
+| `room_artifact_publish` / `room_artifact_list` / `room_artifact_read` | 发布 / 列出 / 按需分片读取共享产物 |
 
-### RPC (`rooms`)
+### RPC（`rooms`）
 
-`overview`, `getRoomState`, `createRoom`, `deleteRoom`, `archiveRoom`, `unarchiveRoom`, `addMember`, `removeMember`, `setManager`, `setRoomMode`, `startStage`, `resumeStage`, `startRun`, `pauseRun`, `resumeRun`, `addBudget`, `cancelRun`, `sendHumanMessage`, `listDecisions`, `resolveDecision`.
+`overview`, `getRoomState`, `createRoom`, `deleteRoom`, `archiveRoom`, `unarchiveRoom`, `addMember`, `removeMember`, `setManager`, `setRoomMode`, `startStage`, `resumeStage`, `startRun`, `pauseRun`, `resumeRun`, `addBudget`, `cancelRun`, `sendHumanMessage`, `listDecisions`, `resolveDecision`。
 
-## When There Are Many Rooms
+## 房间很多时
 
-- The top only shows the current room selector `{Room name} ▾` + `＋ New`, no longer stacking room chips horizontally.
-- Click the selector to expand an inline room list (max height 260, scrollable; a search box appears when there are more than 8 rooms); the current room is highlighted, and clicking a name switches to it.
-- Each row can be **archived** (inline confirmation): archiving keeps history/members/tasks/decisions but no further messages can be sent or wakeups made; active runs/pending decisions/tasks are safely canceled. Archived rooms are under "View archived rooms" at the bottom of the list and can be **restored**.
-- Archived rooms can be **permanently deleted** (second confirmation; a transactional cascade deletes the room's messages, members, tasks, decisions, and artifact index; shared blobs are not deleted for now). Active rooms must be archived before permanent deletion.
+- 顶部只显示当前房间选择器 `{房间名} ▾` + `＋ 新建`，不再横向堆房间 chip。
+- 点选择器展开内联房间列表（最高 260，可滚动；房间超过 8 个时出现搜索框）；当前房间高亮，点名字切换。
+- 每行可 **归档**（行内确认）：归档后保留历史/成员/任务/决策，但不能再发消息或唤醒；活动 run/待决策/任务会被安全取消。已归档房间在列表底部「查看已归档房间」里，可 **恢复**。
+- 已归档房间可 **永久删除**（二次确认，事务级联删除该房间的消息、成员、任务、决策、产物索引；共享 blob 暂不删）。活跃房间必须先归档才能永久删除。
 
-## Data and Configuration
+## 数据与配置
 
-- SQLite: `<dataDir>/rooms.sqlite` (default `~/.local/share/opencode-rooms`, overridable with `options.dataDir` or the environment variable `OPENCODE_ROOMS_DATA`)
-- Artifact snapshots: `<dataDir>/artifacts/blobs/<sha256>`
-- `OPENCODE_ROOMS_ADMIN_TOKEN`: when set, admin RPCs must include a `token` field; when unset, single-machine local trust mode is used.
-- Permissions: `allow` / `ask` / `deny` rules can be configured for the `rooms` action.
+- SQLite：`<dataDir>/rooms.sqlite`（默认 `~/.local/share/opencode-rooms`，可用 `options.dataDir` 或环境变量 `OPENCODE_ROOMS_DATA` 覆盖）
+- 产物快照：`<dataDir>/artifacts/blobs/<sha256>`
+- `OPENCODE_ROOMS_ADMIN_TOKEN`：设置后，管理 RPC 必须带 `token` 字段；不设置时为单机本地信任模式。
+- 权限：可给 `rooms` action 配 `allow` / `ask` / `deny` 规则。
 
-## Development and Verification
+## 开发与验证
 
 ```bash
-npm test            # node:test core tests (36 items)
-npm run typecheck   # server-side type check
+npm test            # node:test 核心测试（37 项）
+npm run typecheck   # 服务端类型检查
 npm run typecheck:gui
 ```
 
-Core logic lives in `src/service.ts` (does not depend on the OpenCode API), the OpenCode adapter in `src/index.ts` + `src/adapter-opencode.ts`, and the GUI panel in `gui/init.ts`.
+核心逻辑在 `src/service.ts`（不依赖 OpenCode API），OpenCode 适配在 `src/index.ts` + `src/adapter-opencode.ts`，GUI 面板在 `gui/init.ts`。
 
-## Changelog and Acceptance Records
+## 变更与验收记录
 
 - [CHANGELOG.md](./CHANGELOG.md)
 - [docs/security.md](./docs/security.md) · [docs/acceptance.md](./docs/acceptance.md)
 
-## Security Boundaries and Known Limitations
+## 安全边界与已知限制
 
-- **Human-only RPCs currently use a single-machine local trust model**: processes under the same account can call them; an Agent with shell permission could theoretically bypass room roles to call admin RPCs. For strong isolation, configure `OPENCODE_ROOMS_ADMIN_TOKEN` and restrict Agent permissions.
-- The Manager does not automatically switch its host Agent to read-only; whether the Manager only plans is up to you.
-- Messages do not grant host permissions: native permission dialogs are still shown by OpenCode itself, and group chat never auto-approves.
-- Waiting for tests / decisions consumes no model calls; however, whether the model follows "must submit a test request" still depends on it following the system brief; when it misses, simply remind it to use `room_test_request`.
-- Delivery receipts depend on native `session.inbox.delivered` events; in rare cases they may remain at `admitted`.
-- GUI auto-refresh polls every 2.5 seconds; the right scrollbar uses the native Desktop scrollbar and cannot be styled.
-- Only supports `opencode` sessions within the same OpenCode Server; cross-machine, external Agents (Codex / Gemini), copying files into the workspace (materialize), multi-level management / multiple Managers are not yet implemented (currently only a single Manager + flat Workers).
-- Stage auto-relay depends on OpenCode's `session.hook("experimental.idle")`; the plugin validates acceptance structure, evidence reference existence, open tasks/decisions, and version freezing, but cannot prove the AI's test conclusions are actually correct; final acceptance is still confirmed by you. Real multi-session long-running stress testing has not yet been completed.
+- **人类专属 RPC 目前是单机本地信任模型**：同账户进程可调用；Agent 若拥有 shell 权限理论上可绕过房间角色调用管理 RPC。需强隔离时请配置 `OPENCODE_ROOMS_ADMIN_TOKEN` 并限制 Agent 权限。
+- Manager 不会自动切换宿主 Agent 为只读；是否让 Manager 只做规划由你决定。
+- 消息不授予宿主权限：原生权限弹窗仍由 OpenCode 自己弹出，群聊不会自动批准。
+- 等待测试 / 决策期间不占模型调用；但模型是否遵守「必须提交测试请求」仍依赖其遵循系统简报，出现遗漏时直接提醒它使用 `room_test_request`。
+- 投递回执依赖原生 `session.inbox.delivered` 事件；极少数情况下可能停留在 `admitted`。
+- GUI 的自动刷新为 2.5 秒轮询；右侧滚动条沿用 Desktop 原生滚动条，无法自定义样式。
+- 仅支持同 OpenCode Server 内的 `opencode` 会话；跨机器、外部 Agent（Codex / Gemini）、文件复制到工作区（materialize）、多级管理 / 多 Manager 尚未实现（当前只有单个 Manager + 平铺 Worker）。
+- 阶段自动接力依赖 OpenCode 的 `session.hook("experimental.idle")`；插件校验验收结构、证据引用存在性、开放任务/待决策与版本冻结，但不能证明 AI 的测试结论真实正确，最终仍由你确认验收。真实多会话长跑压力测试尚未完成。
 
 ## License
 

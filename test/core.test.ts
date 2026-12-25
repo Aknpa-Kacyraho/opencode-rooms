@@ -7,6 +7,7 @@ import { FakeAdapter } from "../src/adapter.ts"
 import { evaluateAction } from "../src/policy.ts"
 import { RoomService } from "../src/service.ts"
 import { RoomStore } from "../src/store.ts"
+import { DEFAULT_POLICY } from "../src/types.ts"
 
 async function setup() {
   const dir = mkdtempSync(join(tmpdir(), "opencode-rooms-test-"))
@@ -1611,6 +1612,58 @@ test("removing a Worker cancels their active stage task and re-arms the stage ob
     assert.equal(t.service.getStageObligation(room.id).action, "WAIT_WORKERS")
   } finally {
     t.cleanup()
+  }
+})
+
+test("default run policy dispatches to 7 workers concurrently; old default run limits upgrade on reopen", async () => {
+  assert.ok(DEFAULT_POLICY.maxConcurrentWakes >= 12)
+  assert.ok(DEFAULT_POLICY.maxAutoWakes >= 30)
+  const t = await setup()
+  try {
+    const room = await t.service.createRoom({ name: "many", mode: "managed" })
+    const manager = await t.service.addMember(room.id, { runtime: "opencode", sessionId: "ses_many_mgr" }, { role: "manager", name: "mgr" })
+    const workers = []
+    for (let i = 0; i < 7; i++) {
+      workers.push(await t.service.addMember(room.id, { runtime: "opencode", sessionId: `ses_many_${i}` }, { role: "worker", name: `w${i}` }))
+    }
+    t.service.startRun(room.id, "dispatch all", {
+      maxAutoWakes: DEFAULT_POLICY.maxAutoWakes,
+      reservedWakes: DEFAULT_POLICY.reservedWakes,
+      maxConcurrentWakes: DEFAULT_POLICY.maxConcurrentWakes,
+    })
+    for (const w of workers) {
+      const res = await t.service.assignTask({
+        roomId: room.id,
+        managerMemberId: manager.id,
+        workerMemberId: w.id,
+        objective: `task ${w.name}`,
+      })
+      assert.equal(res.task.state, "assigned")
+      assert.equal(res.deliveries.queued, 1)
+    }
+    assert.equal(t.service.listTasks(room.id).filter((task) => task.state === "assigned").length, 7)
+
+    // Simulate an old run with the previous restrictive defaults and reopen the store.
+    t.store.run("UPDATE runs SET max_auto_wakes = 8, used_wakes = 2, max_concurrent_wakes = 2 WHERE room_id = ?", room.id)
+  } finally {
+    t.cleanup()
+  }
+  const dir = mkdtempSync(join(tmpdir(), "opencode-rooms-migrate-"))
+  try {
+    const store = await RoomStore.open(join(dir, "rooms.sqlite"))
+    const service = new RoomService(store, new FakeAdapter(), { artifactsDir: join(dir, "artifacts") })
+    const room = await service.createRoom({ name: "old", mode: "managed" })
+    await service.addMember(room.id, { runtime: "opencode", sessionId: "ses_old_m" }, { role: "manager", name: "m" })
+    const run = service.startRun(room.id, "old run")
+    store.run("UPDATE runs SET max_auto_wakes = 8, used_wakes = 2, max_concurrent_wakes = 2 WHERE id = ?", run.id)
+    store.close()
+    const store2 = await RoomStore.open(join(dir, "rooms.sqlite"))
+    const row = store2.get("SELECT max_auto_wakes, max_concurrent_wakes FROM runs WHERE id = ?", run.id) as any
+    assert.equal(row.max_auto_wakes, 30)
+    assert.equal(row.max_concurrent_wakes, 12)
+    store2.close()
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
   }
 })
 

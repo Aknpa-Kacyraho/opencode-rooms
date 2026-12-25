@@ -663,6 +663,8 @@ export default Plugin.define({
               ...(input.reservedWakes != null ? { reservedWakes: input.reservedWakes } : {}),
               ...(input.maxChainDepth != null ? { maxChainDepth: input.maxChainDepth } : {}),
               ...(input.maxChainWakes != null ? { maxChainWakes: input.maxChainWakes } : {}),
+              ...(input.maxConcurrentWakes != null ? { maxConcurrentWakes: input.maxConcurrentWakes } : {}),
+              ...(input.maxPendingPerSession != null ? { maxPendingPerSession: input.maxPendingPerSession } : {}),
             },
             "human",
           )

@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.3.4
+
+### Raise concurrency & auto-wake limits for multi-worker rooms
+- Default per-run auto-wake budget raised from 8 to 30 and max concurrent wakes from 2 to 12, so a Manager in an 8-session room can dispatch tasks to all 7 Workers at once instead of hitting `concurrency_limit` after 2.
+- Existing active runs still using the old default limits (`max_auto_wakes = 8` / `max_concurrent_wakes = 2`) are upgraded once on plugin load to 30 / 12; already-added budgets are preserved.
+- `startRun` RPC accepts optional `maxConcurrentWakes` and `maxPendingPerSession` overrides.
+- Tests: 37 core tests (added 7-worker concurrent dispatch and migration of old run limits).
+
 ## 0.3.3
 
 ### Member chips wrap instead of overflowing

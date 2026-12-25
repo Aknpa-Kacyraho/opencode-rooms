@@ -288,11 +288,11 @@ export interface RoomPolicy {
 
 export const DEFAULT_POLICY: RoomPolicy = {
   maxWorkers: 5,
-  maxAutoWakes: 8,
+  maxAutoWakes: 30,
   reservedWakes: 1,
   maxChainDepth: 3,
   maxChainWakes: 6,
-  maxConcurrentWakes: 2,
+  maxConcurrentWakes: 12,
   maxPendingPerSession: 3,
   maxReviewRounds: 2,
   maxActiveTasksPerWorker: 1,

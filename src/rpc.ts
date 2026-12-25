@@ -80,7 +80,7 @@ export const RoomsRpc = Rpc.define({
     startRun: {
       input: {
         type: "object",
-        properties: { roomId: str, objective: str, maxAutoWakes: num, reservedWakes: num, maxChainDepth: num, maxChainWakes: num, token: str },
+        properties: { roomId: str, objective: str, maxAutoWakes: num, reservedWakes: num, maxChainDepth: num, maxChainWakes: num, maxConcurrentWakes: num, maxPendingPerSession: num, token: str },
         required: ["roomId"],
         additionalProperties: false,
       },
