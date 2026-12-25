@@ -57,6 +57,8 @@ interface WakeOutcome {
 
 const TERMINAL_RUN_STATES: RunState[] = ["completed", "cancelled"]
 const ACTIVE_TASK_STATES: TaskState[] = ["assigned", "running", "blocked", "waiting_decision", "review"]
+const BUDGET_EXHAUSTED_TITLE = "自动唤醒预算耗尽"
+const BUDGET_EXHAUSTED_EXTRA_WAKES = 50
 
 export class RoomService {
   private readonly now: () => number
@@ -312,6 +314,123 @@ export class RoomService {
     return this.mapDecision(row)
   }
 
+  /**
+   * Mark in-flight deliveries cancelled and refund the auto-wake budget they reserved.
+   * Must run inside the caller's transaction. Restores runs that were budget_exhausted
+   * only because of the refunded wakes.
+   */
+  private cancelDeliveryRows(
+    rows: Array<{ id: ID; room_id: ID; chain_id: ID; run_id: ID | null; reason: string }>,
+    now: number,
+  ): number {
+    let cancelled = 0
+    const touchedRuns = new Set<ID>()
+    for (const row of rows) {
+      const changed = this.store.run(
+        "UPDATE deliveries SET state = 'cancelled', updated_at = ? WHERE id = ? AND state IN ('queued','admitted','unknown')",
+        now,
+        row.id,
+      ).changes
+      if (changed <= 0) continue
+      cancelled += changed
+      if (row.run_id && !String(row.reason).startsWith("human")) {
+        this.store.run("UPDATE runs SET used_wakes = MAX(used_wakes - 1, 0), updated_at = ? WHERE id = ?", now, row.run_id)
+        this.store.run(
+          "UPDATE chain_wakes SET wake_count = MAX(wake_count - 1, 0) WHERE chain_id = ? AND room_id = ?",
+          row.chain_id,
+          row.room_id,
+        )
+        touchedRuns.add(row.run_id)
+      }
+    }
+    for (const runId of touchedRuns) {
+      const pendingRoom = this.store.get(
+        "SELECT COUNT(*) AS c FROM decisions WHERE run_id = ? AND state = 'pending' AND blocking_scope = 'room'",
+        runId,
+      ) as any
+      this.store.run(
+        `UPDATE runs SET state = CASE
+           WHEN state = 'budget_exhausted' AND used_wakes < max_auto_wakes
+             THEN CASE WHEN ? > 0 THEN 'waiting_decision' ELSE 'running' END
+           ELSE state
+         END, updated_at = ? WHERE id = ?`,
+        Number(pendingRoom?.c ?? 0),
+        now,
+        runId,
+      )
+    }
+    return cancelled
+  }
+
+  private cancelMemberDeliveries(memberId: ID, now: number): number {
+    const rows = this.store.all(
+      "SELECT id, room_id, chain_id, run_id, reason FROM deliveries WHERE member_id = ? AND state IN ('queued','admitted','unknown')",
+      memberId,
+    ) as Array<{ id: ID; room_id: ID; chain_id: ID; run_id: ID | null; reason: string }>
+    return this.cancelDeliveryRows(rows, now)
+  }
+
+  private cancelRoomAutoDeliveries(roomId: ID, now: number): number {
+    const rows = this.store.all(
+      "SELECT id, room_id, chain_id, run_id, reason FROM deliveries WHERE room_id = ? AND state IN ('queued','admitted','unknown') AND reason LIKE 'auto:%'",
+      roomId,
+    ) as Array<{ id: ID; room_id: ID; chain_id: ID; run_id: ID | null; reason: string }>
+    return this.cancelDeliveryRows(rows, now)
+  }
+
+  /**
+   * End the managed workflow for a room: revoke every manager role, detach reporting
+   * lines, cancel auto deliveries (refunding budgets), cancel open tasks and ordinary
+   * pending decisions (player tests are preserved), and switch the room to flat mode.
+   * Must run inside the caller's transaction.
+   */
+  private flattenManagedRoom(
+    roomId: ID,
+    actor: string,
+    action: string,
+    now: number,
+    extraDetail: Record<string, unknown> = {},
+  ): { revokedManagers: number; cancelledTasks: number; cancelledDecisions: number; cancelledDeliveries: number } {
+    const managers = this.store.all(
+      "SELECT id FROM members WHERE room_id = ? AND left_at IS NULL AND role = 'manager'",
+      roomId,
+    ) as Array<{ id: ID }>
+    for (const row of managers) {
+      this.store.run("UPDATE members SET role = 'worker', reports_to = NULL, role_epoch = role_epoch + 1 WHERE id = ?", row.id)
+    }
+    const cancelledDeliveries = this.cancelRoomAutoDeliveries(roomId, now)
+    this.store.run("UPDATE members SET reports_to = NULL WHERE room_id = ? AND left_at IS NULL", roomId)
+    const cancelledTasks = this.store.run(
+      "UPDATE tasks SET state = 'cancelled', updated_at = ? WHERE room_id = ? AND state NOT IN ('done','failed','cancelled')",
+      now,
+      roomId,
+    ).changes
+    const cancelledDecisions = this.store.run(
+      "UPDATE decisions SET state = 'cancelled', resolved_at = ? WHERE room_id = ? AND state = 'pending' AND category != 'player_test'",
+      now,
+      roomId,
+    ).changes
+    this.store.run(
+      `UPDATE runs SET state = 'running', updated_at = ?
+       WHERE room_id = ? AND state = 'waiting_decision'
+         AND NOT EXISTS (SELECT 1 FROM decisions d WHERE d.run_id = runs.id AND d.state = 'pending' AND d.blocking_scope = 'room')`,
+      now,
+      roomId,
+    )
+    this.store.run(
+      "UPDATE rooms SET mode = 'flat', root_manager_member_id = NULL, hierarchy_version = hierarchy_version + 1 WHERE id = ?",
+      roomId,
+    )
+    this.audit(roomId, actor, action, {
+      ...extraDetail,
+      revokedManagers: managers.length,
+      cancelledTasks,
+      cancelledDecisions,
+      cancelledDeliveries,
+    })
+    return { revokedManagers: managers.length, cancelledTasks, cancelledDecisions, cancelledDeliveries }
+  }
+
   // ---------- rooms & membership (human administration) ----------
 
   async createRoom(input: { name: string; mode?: "flat" | "managed"; objective?: string; maxHierarchyDepth?: number; actor?: string }): Promise<Room> {
@@ -482,54 +601,68 @@ export class RoomService {
     let cancelled = 0
     this.store.transaction(() => {
       this.store.run("UPDATE members SET left_at = ?, membership_epoch = membership_epoch + 1 WHERE id = ?", now, memberId)
-      cancelled = this.store.run(
-        "UPDATE deliveries SET state = 'cancelled', updated_at = ? WHERE member_id = ? AND state IN ('queued','admitted','unknown')",
-        now,
-        memberId,
-      ).changes
+      cancelled = this.cancelMemberDeliveries(memberId, now)
       if (member.role === "manager") {
-        this.store.run("UPDATE rooms SET root_manager_member_id = NULL, hierarchy_version = hierarchy_version + 1 WHERE id = ?", roomId)
-        this.store.run("UPDATE members SET reports_to = NULL WHERE room_id = ? AND reports_to = ? AND left_at IS NULL", roomId, memberId)
+        const next = this.store.get(
+          "SELECT id FROM members WHERE room_id = ? AND left_at IS NULL AND role = 'manager' ORDER BY joined_at LIMIT 1",
+          roomId,
+        ) as { id?: ID } | undefined
+        if (next?.id) {
+          this.store.run(
+            "UPDATE rooms SET root_manager_member_id = ?, hierarchy_version = hierarchy_version + 1 WHERE id = ?",
+            next.id,
+            roomId,
+          )
+          this.store.run(
+            "UPDATE members SET reports_to = ? WHERE room_id = ? AND left_at IS NULL AND role = 'worker'",
+            next.id,
+            roomId,
+          )
+          this.audit(roomId, actor, "member.remove", { memberId, newManagerId: next.id })
+        } else {
+          // Removing the last Manager ends the managed workflow: return to flat and close open work.
+          this.flattenManagedRoom(roomId, actor, "member.remove", now, { memberId })
+        }
+      } else {
+        this.audit(roomId, actor, "member.remove", { memberId })
       }
-      this.audit(roomId, actor, "member.remove", { memberId })
     })
     return { member: this.getMemberRow(memberId), cancelledDeliveries: cancelled }
   }
 
   /**
-   * Switch room mode. "flat" revokes every manager role (all management permissions),
-   * detaches reports_to, and cancels queued deliveries to former managers.
+   * Switch room mode. "flat" ends the managed workflow: every Manager becomes a Worker,
+   * reporting lines clear, auto deliveries cancel, open tasks and ordinary pending
+   * decisions are cancelled (player tests are kept), and the room becomes flat.
    * "managed" requires an existing manager (use setManager to appoint one first).
    */
-  async setRoomMode(roomId: ID, mode: "flat" | "managed", actor = "human"): Promise<{ room: Room; revokedManagers: number }> {
+  async setRoomMode(
+    roomId: ID,
+    mode: "flat" | "managed",
+    actor = "human",
+  ): Promise<{ room: Room; revokedManagers: number; cancelledTasks: number; cancelledDecisions: number }> {
     const room = this.requireWritableRoom(roomId)
     if (mode !== "flat" && mode !== "managed") throw new RoomError("invalid_mode", "Room mode must be flat or managed")
     if (mode === "managed" && !room.rootManagerMemberId) {
       throw new RoomError("manager_required", "Appoint a Manager first; a managed room needs one")
     }
-    if (room.mode === mode) return { room, revokedManagers: 0 }
+    if (room.mode === mode) return { room, revokedManagers: 0, cancelledTasks: 0, cancelledDecisions: 0 }
     const now = this.now()
-    let revoked = 0
+    let result = { revokedManagers: 0, cancelledTasks: 0, cancelledDecisions: 0 }
     this.store.transaction(() => {
       if (mode === "flat") {
-        const managers = this.store.all("SELECT id FROM members WHERE room_id = ? AND left_at IS NULL AND role = 'manager'", roomId)
-        revoked = managers.length
-        for (const row of managers as Array<{ id: string }>) {
-          this.store.run("UPDATE members SET role = 'worker', reports_to = NULL, role_epoch = role_epoch + 1 WHERE id = ?", row.id)
-          this.store.run(
-            "UPDATE deliveries SET state = 'cancelled', updated_at = ? WHERE member_id = ? AND state IN ('queued','admitted','unknown')",
-            now,
-            row.id,
-          )
+        const flat = this.flattenManagedRoom(roomId, actor, "management.setMode", now, { from: room.mode, to: mode })
+        result = {
+          revokedManagers: flat.revokedManagers,
+          cancelledTasks: flat.cancelledTasks,
+          cancelledDecisions: flat.cancelledDecisions,
         }
-        this.store.run("UPDATE members SET reports_to = NULL WHERE room_id = ? AND left_at IS NULL", roomId)
-        this.store.run("UPDATE rooms SET mode = 'flat', root_manager_member_id = NULL, hierarchy_version = hierarchy_version + 1 WHERE id = ?", roomId)
       } else {
         this.store.run("UPDATE rooms SET mode = 'managed', hierarchy_version = hierarchy_version + 1 WHERE id = ?", roomId)
+        this.audit(roomId, actor, "management.setMode", { from: room.mode, to: mode, revokedManagers: 0 })
       }
-      this.audit(roomId, actor, "management.setMode", { from: room.mode, to: mode, revokedManagers: revoked })
     })
-    return { room: this.getRoomRow(roomId), revokedManagers: revoked }
+    return { room: this.getRoomRow(roomId), ...result }
   }
 
   async setManager(roomId: ID, memberId: ID, actor = "human"): Promise<{ room: Room; manager: RoomMember }> {
@@ -540,11 +673,7 @@ export class RoomService {
       const prev = this.getRoomRow(roomId).rootManagerMemberId
       if (prev && prev !== memberId) {
         this.store.run("UPDATE members SET role = 'worker', reports_to = ?, role_epoch = role_epoch + 1 WHERE id = ?", memberId, prev)
-        this.store.run(
-          "UPDATE deliveries SET state = 'cancelled', updated_at = ? WHERE member_id = ? AND state IN ('queued','admitted','unknown')",
-          now,
-          prev,
-        )
+        this.cancelMemberDeliveries(prev, now)
       }
       this.store.run("UPDATE members SET role = 'manager', reports_to = NULL, role_epoch = role_epoch + 1 WHERE id = ?", memberId)
       this.store.run(
@@ -647,12 +776,12 @@ export class RoomService {
   resumeRun(runId: ID, actor = "human"): WorkRun {
     const run = this.getRunRow(runId)
     if (run.state === "cancelled" || run.state === "completed") throw new RoomError("run_closed", `Run is already ${run.state}`)
+    if (run.state === "budget_exhausted" || run.usedWakes >= run.maxAutoWakes) {
+      throw new RoomError("budget_exhausted", "Add budget before resuming; continuing never resets budget")
+    }
     const pending = this.store.get("SELECT COUNT(*) AS c FROM decisions WHERE run_id = ? AND state = 'pending'", runId) as any
     if (run.state === "waiting_decision" || Number(pending?.c ?? 0) > 0) {
       throw new RoomError("pending_decisions", "Resolve pending human decisions before resuming")
-    }
-    if (run.state === "budget_exhausted" || run.usedWakes >= run.maxAutoWakes) {
-      throw new RoomError("budget_exhausted", "Add budget before resuming; continuing never resets budget")
     }
     this.store.run("UPDATE runs SET state = 'running', updated_at = ? WHERE id = ?", this.now(), runId)
     this.audit(run.roomId, actor, "run.resume", { runId })
@@ -661,13 +790,22 @@ export class RoomService {
 
   addBudget(runId: ID, extraWakes: number, actor = "human"): WorkRun {
     if (!Number.isInteger(extraWakes) || extraWakes < 1) throw new RoomError("invalid_budget", "extraWakes must be a positive integer")
-    const run = this.getRunRow(runId)
-    if (run.state === "cancelled" || run.state === "completed") throw new RoomError("run_closed", `Run is already ${run.state}`)
     const now = this.now()
-    const roomBlock = this.store.get("SELECT COUNT(*) AS c FROM decisions WHERE run_id = ? AND state = 'pending' AND blocking_scope = 'room'", runId) as any
-    const nextState = Number(roomBlock?.c ?? 0) > 0 ? "waiting_decision" : run.state === "budget_exhausted" ? "running" : run.state
-    this.store.run("UPDATE runs SET max_auto_wakes = max_auto_wakes + ?, state = ?, updated_at = ? WHERE id = ?", extraWakes, nextState, now, runId)
-    this.audit(run.roomId, actor, "run.addBudget", { runId, extraWakes })
+    this.store.transaction(() => {
+      const run = this.getRunRow(runId)
+      if (run.state === "cancelled" || run.state === "completed") throw new RoomError("run_closed", `Run is already ${run.state}`)
+      const roomBlock = this.store.get("SELECT COUNT(*) AS c FROM decisions WHERE run_id = ? AND state = 'pending' AND blocking_scope = 'room'", runId) as any
+      const nextState = Number(roomBlock?.c ?? 0) > 0 ? "waiting_decision" : run.state === "budget_exhausted" ? "running" : run.state
+      this.store.run("UPDATE runs SET max_auto_wakes = max_auto_wakes + ?, state = ?, updated_at = ? WHERE id = ?", extraWakes, nextState, now, runId)
+      // Adding budget resolves the pending budget alert; stale cards must not block resume.
+      this.store.run(
+        "UPDATE decisions SET state = 'cancelled', resolved_at = ? WHERE run_id = ? AND state = 'pending' AND category = 'incident' AND title = ?",
+        now,
+        runId,
+        BUDGET_EXHAUSTED_TITLE,
+      )
+      this.audit(run.roomId, actor, "run.addBudget", { runId, extraWakes })
+    })
     return this.getRunRow(runId)
   }
 
@@ -742,6 +880,57 @@ export class RoomService {
     return Number(row?.wake_count ?? 0)
   }
 
+  /**
+   * When a managed run first hits budget_exhausted, immediately create ONE actionable
+   * human incident instead of waiting for the stall watchdog (which only watches running runs).
+   * Returns true when a new decision was inserted. Must run inside a transaction.
+   */
+  private ensureBudgetExhaustedIncident(runId: ID, now: number): boolean {
+    const run = this.getRunRow(runId)
+    const room = this.getRoomRow(run.roomId)
+    if (room.mode !== "managed" || !room.rootManagerMemberId) return false
+    const manager = this.store.get(
+      "SELECT id FROM members WHERE id = ? AND room_id = ? AND left_at IS NULL AND role = 'manager'",
+      room.rootManagerMemberId,
+      run.roomId,
+    ) as { id?: ID } | undefined
+    if (!manager?.id) return false
+    const existing = this.store.get(
+      "SELECT id FROM decisions WHERE room_id = ? AND run_id = ? AND state = 'pending' AND category = 'incident' AND title = ? LIMIT 1",
+      run.roomId,
+      runId,
+      BUDGET_EXHAUSTED_TITLE,
+    )
+    if (existing) return false
+    const id = this.id("dec")
+    const options: DecisionOption[] = [
+      {
+        id: "add",
+        label: `追加 ${BUDGET_EXHAUSTED_EXTRA_WAKES} 次并继续`,
+        description: `增加 ${BUDGET_EXHAUSTED_EXTRA_WAKES} 次自动唤醒预算，并唤醒 Manager 继续推进`,
+        recommended: true,
+      },
+      { id: "ack", label: "先停在这里", description: "保持暂停，不唤醒任何人" },
+    ]
+    this.store.run(
+      `INSERT INTO decisions (id, room_id, run_id, source_member_id, submitted_by_manager_id, task_ids, category, title, summary, reason_for_escalation, impact_if_deferred, options, recommended_option_id, blocking_scope, state, revision, created_at, resolved_at, test_payload)
+       VALUES (?, ?, ?, ?, ?, '[]', 'incident', ?, ?, ?, ?, ?, 'add', 'none', 'pending', 1, ?, NULL, NULL)`,
+      id,
+      run.roomId,
+      runId,
+      manager.id,
+      manager.id,
+      BUDGET_EXHAUSTED_TITLE,
+      `本轮自动唤醒预算（${run.maxAutoWakes} 次）已用完，Manager 无法继续自动推进。`,
+      "自动推进触发预算上限",
+      "房间会自动停止，直到追加预算或人工介入",
+      JSON.stringify(options),
+      now,
+    )
+    this.audit(run.roomId, "system", "run.budgetExhausted", { runId, decisionId: id })
+    return true
+  }
+
   private reserveWake(roomId: ID, member: RoomMember, chainId: ID, depth: number, humanOrigin: string | null = null): { ok: true; run: WorkRun | null; deliveryId: ID } | { ok: false; reason: string } {
     const now = this.now()
     if (humanOrigin) {
@@ -804,7 +993,12 @@ export class RoomService {
       roomId,
     )
     if (this.getRunRow(run.id).usedWakes >= run.maxAutoWakes) {
-      this.store.run("UPDATE runs SET state = 'budget_exhausted', updated_at = ? WHERE id = ?", now, run.id)
+      const exhausted = this.store.run(
+        "UPDATE runs SET state = 'budget_exhausted', updated_at = ? WHERE id = ? AND state != 'budget_exhausted'",
+        now,
+        run.id,
+      ).changes
+      if (exhausted > 0) this.ensureBudgetExhaustedIncident(run.id, now)
     }
     return { ok: true, run: this.getRunRow(run.id), deliveryId }
   }
@@ -1319,6 +1513,23 @@ export class RoomService {
         if (covered) continue
         const room = this.getRoomRow(row.room_id)
         const manager = room.rootManagerMemberId ? this.getMemberRow(room.rootManagerMemberId) : null
+        if (manager && manager.leftAt === null) {
+          // A queued/admitted wake means the Manager has not had a chance to process it yet.
+          // Unknown/stuck deliveries longer than 3x the timeout stop suppressing the alert.
+          const inFlight = this.store.get(
+            "SELECT MAX(updated_at) AS latest FROM deliveries WHERE member_id = ? AND state IN ('queued','admitted','unknown')",
+            manager.id,
+          ) as any
+          if (inFlight?.latest != null && Number(inFlight.latest) > now - timeoutMs * 3) continue
+          // If the Manager received a wake after this task update (the report itself or any
+          // other activity), start the stall clock from that delivery time instead.
+          const recentDelivery = this.store.get(
+            "SELECT MAX(updated_at) AS latest FROM deliveries WHERE member_id = ? AND state = 'delivered' AND updated_at > ?",
+            manager.id,
+            row.task_updated_at,
+          ) as any
+          if (recentDelivery?.latest != null && Number(recentDelivery.latest) > cutoff) continue
+        }
         const submitter =
           manager && manager.leftAt === null
             ? manager
@@ -1532,6 +1743,31 @@ export class RoomService {
         now,
       )
       this.store.run("UPDATE decisions SET state = ?, revision = revision + 1, resolved_at = ? WHERE id = ?", nextState, now, decision.id)
+      // Budget-exhausted incident: "add" raises the run budget and resumes before waking the Manager.
+      if (decision.category === "incident" && decision.title === BUDGET_EXHAUSTED_TITLE && selected === "add") {
+        const runRow = this.store.get("SELECT * FROM runs WHERE id = ?", decision.runId) as any
+        if (runRow && runRow.state !== "cancelled" && runRow.state !== "completed") {
+          const roomBlock = this.store.get(
+            "SELECT COUNT(*) AS c FROM decisions WHERE run_id = ? AND state = 'pending' AND blocking_scope = 'room'",
+            decision.runId,
+          ) as any
+          const nextRunState =
+            Number(roomBlock?.c ?? 0) > 0 ? "waiting_decision" : runRow.state === "budget_exhausted" ? "running" : runRow.state
+          this.store.run(
+            "UPDATE runs SET max_auto_wakes = max_auto_wakes + ?, state = ?, updated_at = ? WHERE id = ?",
+            BUDGET_EXHAUSTED_EXTRA_WAKES,
+            nextRunState,
+            now,
+            decision.runId,
+          )
+          this.store.run(
+            "UPDATE decisions SET state = 'cancelled', resolved_at = ? WHERE run_id = ? AND state = 'pending' AND category = 'incident' AND title = ?",
+            now,
+            decision.runId,
+            BUDGET_EXHAUSTED_TITLE,
+          )
+        }
+      }
       const newTaskState: TaskState | null = nextState === "rejected" ? "cancelled" : "assigned"
       for (const tid of decision.taskIds) {
         const t = this.getTaskRow(tid)
@@ -1572,7 +1808,7 @@ export class RoomService {
       }
     }
     const incidentNote =
-      decision.category === "incident"
+      decision.category === "incident" && decision.taskIds.length > 0
         ? `\nStalled task alert: task(s) ${decision.taskIds.join(", ")} had no Manager action. Take over now: reply to the worker, review the task with room_task_review, or raise room_decision_request if the human must choose. Do not just acknowledge.`
         : ""
     const resolutionText =

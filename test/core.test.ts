@@ -705,8 +705,13 @@ test("setRoomMode('flat') revokes all manager permissions; stalled blocked/revie
     const { room, manager, workerA } = await managedRoom(t.service)
     const task = await t.service.assignTask({ roomId: room.id, managerMemberId: manager.id, workerMemberId: workerA.id, objective: "stall me" })
     await t.service.reportTask({ taskId: task.task.id, workerMemberId: workerA.id, type: "blocked", text: "blocked on manager" })
-    // Force the task to look stale.
+    // Simulate the Manager's wake having been delivered, then force the task to look stale.
     const old = 1000
+    t.store.run(
+      "UPDATE deliveries SET state = 'delivered', updated_at = ? WHERE member_id = ? AND state IN ('queued','admitted','unknown')",
+      old,
+      manager.id,
+    )
     t.store.run("UPDATE tasks SET updated_at = ? WHERE id = ?", old, task.task.id)
     const created1 = t.service.escalateStalledTasks(60000, 100000)
     assert.equal(created1, 1)
@@ -746,6 +751,11 @@ test("stalled-task incident ack silences escalation until the task changes again
     const { room, manager, workerA } = await managedRoom(t.service)
     const task = await t.service.assignTask({ roomId: room.id, managerMemberId: manager.id, workerMemberId: workerA.id, objective: "ack stall" })
     await t.service.reportTask({ taskId: task.task.id, workerMemberId: workerA.id, type: "blocked", text: "blocked" })
+    t.store.run(
+      "UPDATE deliveries SET state = 'delivered', updated_at = ? WHERE member_id = ? AND state IN ('queued','admitted','unknown')",
+      1000,
+      manager.id,
+    )
     t.store.run("UPDATE tasks SET updated_at = ? WHERE id = ?", 1000, task.task.id)
     assert.equal(t.service.escalateStalledTasks(60000, 100000), 1)
     const [incident] = t.service.listDecisions({ roomId: room.id, state: "pending" })
@@ -761,6 +771,118 @@ test("stalled-task incident ack silences escalation until the task changes again
     // A later task update (someone acted) re-arms the watchdog.
     t.store.run("UPDATE tasks SET updated_at = ? WHERE id = ?", incident.createdAt + 50, task.task.id)
     assert.equal(t.service.escalateStalledTasks(60000, 999999), 1)
+  } finally {
+    t.cleanup()
+  }
+})
+
+test("stalled watchdog waits for pending/recent Manager deliveries before firing", async () => {
+  const t = await setup()
+  try {
+    const { room, manager, workerA } = await managedRoom(t.service)
+    const task = await t.service.assignTask({ roomId: room.id, managerMemberId: manager.id, workerMemberId: workerA.id, objective: "queued" })
+    await t.service.reportTask({ taskId: task.task.id, workerMemberId: workerA.id, type: "blocked", text: "blocked" })
+    t.store.run("UPDATE tasks SET updated_at = ? WHERE id = ?", 1000, task.task.id)
+    // The Manager wake is still queued/admitted: not stalled yet.
+    assert.equal(t.service.escalateStalledTasks(60000, 100000), 0)
+    // Delivered recently (inside the timeout window): still wait for the Manager.
+    t.store.run(
+      "UPDATE deliveries SET state = 'delivered', updated_at = ? WHERE member_id = ? AND state IN ('queued','admitted','unknown')",
+      50000,
+      manager.id,
+    )
+    assert.equal(t.service.escalateStalledTasks(60000, 100000), 0)
+    // Delivered long ago and still no action: escalate.
+    t.store.run("UPDATE deliveries SET updated_at = ? WHERE member_id = ? AND state = 'delivered'", 1000, manager.id)
+    assert.equal(t.service.escalateStalledTasks(60000, 100000), 1)
+    assert.equal(t.service.listDecisions({ roomId: room.id, state: "pending" }).length, 1)
+  } finally {
+    t.cleanup()
+  }
+})
+
+test("budget exhaustion creates an actionable incident; resolving 'add' resumes the run", async () => {
+  const t = await setup()
+  try {
+    const { room, run, manager, workerA } = await managedRoom(t.service)
+    t.store.run("UPDATE runs SET max_auto_wakes = 1, reserved_wakes = 0 WHERE id = ?", run.id)
+    await t.service.assignTask({ roomId: room.id, managerMemberId: manager.id, workerMemberId: workerA.id, objective: "exhaust" })
+    assert.equal(t.service.getActiveRun(room.id)!.state, "budget_exhausted")
+    const budget = t.service
+      .listDecisions({ roomId: room.id, state: "pending" })
+      .find((d) => d.title === "自动唤醒预算耗尽")
+    assert.ok(budget, "expected a pending budget-exhausted incident")
+    assert.equal(budget!.category, "incident")
+    assert.equal(budget!.recommendedOptionId, "add")
+    assert.equal(budget!.options.map((o) => o.id).join(","), "add,ack")
+    const before = t.adapter.delivered.length
+    const res = await t.service.resolveDecision({ decisionId: budget!.id, kind: "continue", idempotencyKey: "budget-add-1" })
+    assert.equal(res.decision.state, "approved")
+    assert.equal(t.service.getActiveRun(room.id)!.state, "running")
+    assert.equal(t.service.getActiveRun(room.id)!.maxAutoWakes, 1 + 50)
+    assert.equal(t.adapter.delivered.at(-1)!.member.id, manager.id)
+    assert.ok(t.adapter.delivered.length > before)
+  } finally {
+    t.cleanup()
+  }
+})
+
+test("leaving managed mode cancels open tasks and ordinary decisions but keeps player tests", async () => {
+  const t = await setup()
+  try {
+    const { room, manager, workerA } = await managedRoom(t.service)
+    const task = await t.service.assignTask({ roomId: room.id, managerMemberId: manager.id, workerMemberId: workerA.id, objective: "open" })
+    const ordinary = await t.service.requestDecision({
+      roomId: room.id,
+      managerMemberId: manager.id,
+      category: "direction",
+      title: "pick one",
+      summary: "s",
+      reasonForEscalation: "r",
+      options: [{ id: "a", label: "A", description: "a" }],
+    })
+    const testRequest = await t.service.requestDecision({
+      roomId: room.id,
+      managerMemberId: manager.id,
+      category: "player_test",
+      title: "play it",
+      summary: "s",
+      reasonForEscalation: "r",
+      options: [
+        { id: "pass", label: "通过", description: "ok", recommended: true },
+        { id: "fail", label: "有问题", description: "fix" },
+      ],
+      test: { steps: ["launch", "play"] },
+    })
+    const flat = await t.service.setRoomMode(room.id, "flat")
+    assert.equal(flat.room.mode, "flat")
+    assert.equal(flat.cancelledTasks, 1)
+    assert.equal(flat.cancelledDecisions, 1)
+    assert.equal(t.service.getTask(task.task.id).state, "cancelled")
+    const remaining = t.service.listDecisions({ roomId: room.id, state: "pending" })
+    assert.deepEqual(remaining.map((d) => d.id), [testRequest.id])
+    assert.notEqual(remaining[0].id, ordinary.id)
+  } finally {
+    t.cleanup()
+  }
+})
+
+test("removing the last Manager returns the room to flat mode and cancels open tasks", async () => {
+  const t = await setup()
+  try {
+    const { room, manager, workerA } = await managedRoom(t.service)
+    const task = await t.service.assignTask({ roomId: room.id, managerMemberId: manager.id, workerMemberId: workerA.id, objective: "orphan" })
+    await t.service.removeMember(room.id, manager.id)
+    const after = t.service.getRoom(room.id)
+    assert.equal(after.mode, "flat")
+    assert.equal(after.rootManagerMemberId, null)
+    assert.equal(t.service.getTask(task.task.id).state, "cancelled")
+    assert.equal(t.service.listMembers(room.id).find((m) => m.id === workerA.id)!.role, "worker")
+    assert.equal(t.service.listMembers(room.id).every((m) => m.reportsTo === null), true)
+    await assert.rejects(
+      () => t.service.assignTask({ roomId: room.id, managerMemberId: workerA.id, workerMemberId: workerA.id, objective: "no" }),
+      /forbidden/,
+    )
   } finally {
     t.cleanup()
   }

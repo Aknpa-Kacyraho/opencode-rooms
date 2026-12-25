@@ -120,6 +120,7 @@ export default plugin.defineWindow((ctx: Any) => {
   let confirmDeleteId = ""
   let confirmExitManaged = false
   let confirmDemoteId = ""
+  let confirmRemoveId = ""
   let showAllCandidates = false
   let expandedMessages: Record<string, boolean> = {}
   let refreshSeq = 0
@@ -377,6 +378,7 @@ export default plugin.defineWindow((ctx: Any) => {
     bump()
     const res = await rpc("removeMember", { roomId: selectedRoomId, memberId })
     busy = false
+    confirmRemoveId = ""
     if (res) lastError = ""
     await refresh()
   }
@@ -389,6 +391,7 @@ export default plugin.defineWindow((ctx: Any) => {
       const res = await rpc("setRoomMode", { roomId: selectedRoomId, mode: "flat" })
       confirmExitManaged = false
       confirmDemoteId = ""
+      confirmRemoveId = ""
       if (res) lastError = ""
       await refresh()
     } finally {
@@ -1086,12 +1089,12 @@ export default plugin.defineWindow((ctx: Any) => {
                     size: "small",
                     variant: "outline",
                     help: "取消所有 Manager 的管理权限并退回自由模式",
-                    onPress: () => { confirmExitManaged = true; confirmDemoteId = ""; bump() },
+                    onPress: () => { confirmExitManaged = true; confirmDemoteId = ""; confirmRemoveId = ""; bump() },
                   }),
             ]),
             confirmExitManaged
               ? ui.col({ w: "full", gap: 4 }, [
-                  ui.text("退出后所有 Manager 降为 Worker，成员不再有管理权限，房间变为自由模式；历史与任务保留。", { size: 10, color: "text-weak", wrap: true }),
+                  ui.text("退出后所有 Manager 降为 Worker，房间变为自由模式；进行中的任务、普通待决策和未投递唤醒会被取消，待玩家测试保留，历史记录保留。", { size: 10, color: "text-weak", wrap: true }),
                   ui.row({ gap: 6, align: "center", w: "full" }, [
                     ui.button({ text: "取消", size: "small", variant: "ghost", onPress: () => { confirmExitManaged = false; bump() } }),
                     ui.button({
@@ -1162,16 +1165,31 @@ export default plugin.defineWindow((ctx: Any) => {
                         } else {
                           confirmDemoteId = m.id
                           confirmExitManaged = false
+                          confirmRemoveId = ""
                           bump()
                         }
                       },
                     }),
                 ui.button({
                   key: `remove-${m.id}`,
-                  text: "移出",
+                  text: confirmRemoveId === m.id ? "确认移出 Manager" : "移出",
                   size: "small",
                   variant: "outline",
-                  onPress: view.Handler(() => removeMember(m.id)),
+                  help:
+                    m.role === "manager"
+                      ? "移出当前 Manager 会退出管理模式并退回自由模式，进行中的任务与普通待决策会被取消"
+                      : "把该成员移出房间",
+                  onPress: view.Handler(() => {
+                    if (m.role === "manager" && confirmRemoveId !== m.id) {
+                      confirmRemoveId = m.id
+                      confirmDemoteId = ""
+                      confirmExitManaged = false
+                      bump()
+                      return
+                    }
+                    confirmRemoveId = ""
+                    void removeMember(m.id)
+                  }),
                 }),
               ]),
             ]),
@@ -1496,6 +1514,7 @@ export default plugin.defineWindow((ctx: Any) => {
         confirmDeleteId,
         confirmExitManaged,
         confirmDemoteId,
+        confirmRemoveId,
         showAllCandidates,
         Object.keys(expandedMessages).filter((k) => expandedMessages[k]).join(","),
         passiveNote,

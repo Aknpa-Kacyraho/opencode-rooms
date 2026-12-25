@@ -13,8 +13,8 @@
   - Worker 完成汇报默认唤醒 Manager；Manager 用 `room_task_review` 审核（通过 / 打回重做 / 取消）
   - 需要人类决定时 Manager 用 `room_decision_request` 提交带选项和推荐的决策卡；没有 Manager 的自由房间任何成员都可直接提交
   - 等待你决定时零模型调用、不挂起进程；你的选择会唤醒提交者
-  - **退出管理**：成员页「退出管理」或 Manager 行的「取消管理权」会取消所有 Manager 的管理权限、清空汇报关系并退回自由模式（历史、任务保留）
-  - **Manager 停滞兜底**：Worker 上报 blocked / completed 后超过 3 分钟 Manager 仍无动作，自动生成一条「任务停滞」待决策提醒你（可「唤醒 Manager 继续处理」或「我知道了，稍后处理」），避免全员静默休息
+  - **退出管理**：成员页「退出管理」或 Manager 行的「取消管理权」会取消所有 Manager 的管理权限、清空汇报关系并退回自由模式；进行中的任务、普通待决策与未投递自动唤醒会被取消（待玩家测试保留），历史记录保留
+  - **Manager 停滞兜底**：Worker 上报 blocked / completed 后超过 3 分钟 Manager 仍无动作，自动生成一条「任务停滞」待决策提醒你（可「唤醒 Manager 继续处理」或「我知道了，稍后处理」），避免全员静默休息。Manager 的唤醒仍在排队或刚送达时不会误报；若本轮预算耗尽，会立刻生成「自动唤醒预算耗尽」待决策（追加 50 次并继续 / 先停在这里）
 - **玩家测试闭环**：任何成员在需要你试玩 / 看 / 听 / 手动确认时必须用 `room_test_request` 提交「待玩家测试」卡片，写明目标、准备、步骤、预期和准备好的启动方式（命令 / URL / 文件）。GUI 里点「开始测试」可直接在内嵌终端运行命令，点「通过 / 有问题」才唤醒 AI 继续。
 - **预算与防循环**：每轮运行默认 8 次自动唤醒（预留 1 次给 Manager），单任务链最多 3 层 / 6 次唤醒，单 Worker 单活动任务，返工最多 2 轮；额度和暂停由房间头部的一个「自动唤醒」按钮控制。
 - **省 token**：非房间成员的普通会话看不到任何 `room_*` 工具；成员只看到自己角色能用的工具（Worker 看不到指派/审核/决策工具）；系统简报只保留最小规则，不再每次注入成员名单、工作区路径、预算计数等动态信息（改为按需 `room_members` / `room_tasks` 查询）。
@@ -116,7 +116,7 @@ npm install
 ## 开发与验证
 
 ```bash
-npm test            # node:test 核心测试（19 项）
+npm test            # node:test 核心测试（23 项）
 npm run typecheck   # 服务端类型检查
 npm run typecheck:gui
 ```
@@ -137,6 +137,7 @@ npm run typecheck:gui
 - 投递回执依赖原生 `session.inbox.delivered` 事件；极少数情况下可能停留在 `admitted`。
 - GUI 的自动刷新为 2.5 秒轮询；右侧滚动条沿用 Desktop 原生滚动条，无法自定义样式。
 - 仅支持同 OpenCode Server 内的 `opencode` 会话；跨机器、外部 Agent（Codex / Gemini）、文件复制到工作区（materialize）、多级管理 / 多 Manager 尚未实现（当前只有单个 Manager + 平铺 Worker）。
+- 「阶段验收 / 自动推进闭环」（阶段目标、验收标准、统一集成检查、Manager 自动接力与人工验收）尚未实现，目前只到任务指派 / 审核 / 决策层级。
 - 还没有用真实多会话做过完整管理流程的长跑压力测试。
 
 ## License

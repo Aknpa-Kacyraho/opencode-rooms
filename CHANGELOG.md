@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.2.14
+
+### Lifecycle & stall-detection hardening (GPT review)
+- Leaving managed mode (`setRoomMode('flat')`, 退出管理 / 取消管理权) is now transactional cleanup: all Managers become Workers, reporting lines clear, auto deliveries cancel with wake-budget refunds, open tasks and ordinary pending decisions are cancelled, player tests are preserved, and `waiting_decision` runs resume when unblocked. Per-manager "取消管理权" now goes through the same guard; GUI confirms that open work will be cancelled.
+- Removing the last Manager no longer leaves a `managed` room without a Manager: it returns the room to flat mode, clears `reports_to`, cancels open tasks/ordinary decisions, and GUI asks to confirm before removing a Manager.
+- Budget exhaustion in a managed room immediately creates one pending `自动唤醒预算耗尽` incident with `追加 50 次并继续` / `先停在这里`; resolving `add` raises `max_auto_wakes` and resumes the run, while adding budget from the header clears stale budget incidents.
+- Stall watchdog no longer false-positives while the Manager's wake is queued/admitted (unless stuck >3× timeout) or was delivered within the timeout window; the stall clock now effectively starts when the Manager actually receives a wake.
+- Replacing a Manager similarly cancels the old Manager's queued wakes with budget refunds.
+- Tests: 23 core tests (added watchdog pending/recent delivery, budget-exhausted incident, exit-mode cleanup, remove-Manager flattening).
+
 ## 0.2.13
 
 ### Management lifecycle & stalled-Manager safety net
