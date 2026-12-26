@@ -973,10 +973,10 @@ export class RoomService {
     return rows.map((r) => this.mapMessage(r))
   }
 
-  listDeliveries(roomId?: ID): Delivery[] {
+  listDeliveries(roomId?: ID, limit = -1): Delivery[] {
     const rows = roomId
-      ? this.store.all("SELECT * FROM deliveries WHERE room_id = ? ORDER BY created_at DESC", roomId)
-      : this.store.all("SELECT * FROM deliveries ORDER BY created_at DESC")
+      ? this.store.all("SELECT * FROM deliveries WHERE room_id = ? ORDER BY created_at DESC LIMIT ?", roomId, limit)
+      : this.store.all("SELECT * FROM deliveries ORDER BY created_at DESC LIMIT ?", limit)
     return rows.map((r) => this.mapDelivery(r))
   }
 
@@ -1613,8 +1613,8 @@ export class RoomService {
     return this.mapStage(row)
   }
 
-  listStages(roomId: ID): Stage[] {
-    return this.store.all("SELECT * FROM stages WHERE room_id = ? ORDER BY created_at DESC", roomId).map((r) => this.mapStage(r))
+  listStages(roomId: ID, limit = -1): Stage[] {
+    return this.store.all("SELECT * FROM stages WHERE room_id = ? ORDER BY created_at DESC LIMIT ?", roomId, limit).map((r) => this.mapStage(r))
   }
 
   listStageChecks(stageId: ID): StageCheck[] {
@@ -2990,6 +2990,22 @@ export class RoomService {
 
   // ---------- views for GUI / RPC ----------
 
+  private decisionsWithResolutions(roomId: ID) {
+    const decisions = this.listDecisions({ roomId })
+    if (!decisions.length) return []
+    const rows = this.store.all(
+      "SELECT * FROM resolutions WHERE request_id IN (SELECT id FROM decisions WHERE room_id = ?)",
+      roomId,
+    )
+    const latest = new Map<ID, DecisionResolution>()
+    for (const row of rows) {
+      const resolution = this.mapResolution(row)
+      const previous = latest.get(resolution.requestId)
+      if (!previous || resolution.createdAt > previous.createdAt) latest.set(resolution.requestId, resolution)
+    }
+    return decisions.map((decision) => ({ ...decision, resolution: latest.get(decision.id) ?? null }))
+  }
+
   getRoomState(roomId: ID): Record<string, unknown> {
     const room = this.getRoomRow(roomId)
     const run = this.getActiveRun(roomId) ?? null
@@ -3000,14 +3016,11 @@ export class RoomService {
       messages: this.listMessages(roomId, { limit: 200 }),
       run,
       tasks: this.listTasks(roomId, run?.id),
-      decisions: this.listDecisions({ roomId }).map((decision) => ({
-        ...decision,
-        resolution: this.getResolutionForRequest(decision.id) ?? null,
-      })),
-      deliveries: this.listDeliveries(roomId).slice(0, 100),
+      decisions: this.decisionsWithResolutions(roomId),
+      deliveries: this.listDeliveries(roomId, 100),
       stage,
       stageChecks: stage ? this.listStageChecks(stage.id) : [],
-      stages: this.listStages(roomId).slice(0, 10),
+      stages: this.listStages(roomId, 10),
     }
   }
 

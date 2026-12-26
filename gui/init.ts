@@ -91,6 +91,7 @@ export default plugin.defineWindow((ctx: Any) => {
   const changed = ctx.CreateSignal()
 
   const roomNameEditor = ctx.CreateEditor("")
+  const candidateSearch = ctx.CreateEditor("")
   const roomSearchEditor = ctx.CreateEditor("")
   const messageEditor = ctx.CreateEditor("")
   const decisionNoteEditor = ctx.CreateEditor("")
@@ -108,6 +109,7 @@ export default plugin.defineWindow((ctx: Any) => {
   let decisionNoteKey = ""
   let passiveNote = false
   let lastSig = ""
+  let readingAnchor = ""
   let atBottom = true
   let scrollEpoch = 0
   let knownPending: Record<string, boolean> = {}
@@ -124,7 +126,13 @@ export default plugin.defineWindow((ctx: Any) => {
   let confirmExitManaged = false
   let confirmDemoteId = ""
   let confirmRemoveId = ""
-  let showAllCandidates = false
+  let candidateLimit = 5
+  let historyLimit = 10
+  let showInbox = false
+  let showMenu = false
+  let showTargets = false
+  let messageActions = ""
+  let focusedDecision = ""
   let expandedMessages: Record<string, boolean> = {}
   let refreshSeq = 0
   let currentDirectory = ""
@@ -135,28 +143,42 @@ export default plugin.defineWindow((ctx: Any) => {
     changed.Fire()
   }
 
-  function memberStatus(m: Any): { busy: boolean; label: string; detail: string } {
+  type MemberStatus = { busy: boolean; label: string; detail: string; color: "status-success" | "status-warning" | "text-weak" }
+  const statuses = new Map<string, MemberStatus>()
+  const activeStates = new Set(["assigned", "running", "blocked", "waiting_decision", "review"])
+
+  function indexActivity(snapshot: Any) {
+    const tasks = new Map<string, Any>()
+    const notes = new Map<string, string>()
+    for (const task of snapshot?.tasks ?? []) {
+      const id = task.assignedToMemberId
+      if (id && activeStates.has(task.state) && !tasks.has(id)) tasks.set(id, task)
+    }
+    for (const msg of snapshot?.messages ?? []) {
+      if (msg.kind === "status") notes.set(msg.senderMemberId, msg.text)
+    }
+    return { tasks, notes }
+  }
+
+  let activity = indexActivity(null)
+
+  function memberStatus(m: Any): MemberStatus {
+    const cached = statuses.get(m.id)
+    if (cached) return cached
     let busy = false
     try {
       busy = !!Sessions.Get(m.agent?.sessionId)?.busy
     } catch {}
-    const activeStates = ["assigned", "running", "blocked", "waiting_decision", "review"]
-    const task = (state?.tasks ?? []).find((t: Any) => t.assignedToMemberId === m.id && activeStates.includes(t.state))
-    let lastStatus: Any
-    const messages = state?.messages ?? []
-    for (let i = messages.length - 1; i >= 0; i--) {
-      if (messages[i].senderMemberId === m.id && messages[i].kind === "status") {
-        lastStatus = messages[i]
-        break
-      }
+    const task = activity.tasks.get(m.id)
+    const attention = task?.state === "blocked" || task?.state === "waiting_decision"
+    const status: MemberStatus = {
+      busy,
+      label: busy ? "执行中" : task ? taskStateLabel(task.state) : "空闲",
+      detail: task ? `${taskStateLabel(task.state)} · ${task.objective}` : activity.notes.get(m.id) || (busy ? "运行中" : "等待任务"),
+      color: busy ? "status-success" : attention ? "status-warning" : "text-weak",
     }
-    if (busy) {
-      const detail = task ? `${taskStateLabel(task.state)} · ${task.objective}` : lastStatus ? lastStatus.text : "运行中"
-      return { busy: true, label: "执行中", detail }
-    }
-    if (task) return { busy: false, label: task.state === "running" ? "空闲" : taskStateLabel(task.state), detail: `${taskStateLabel(task.state)} · ${task.objective}` }
-    if (lastStatus) return { busy: false, label: "空闲", detail: lastStatus.text }
-    return { busy: false, label: "空闲", detail: "等待任务" }
+    statuses.set(m.id, status)
+    return status
   }
 
   function openSession(sessionId?: string) {
@@ -173,13 +195,14 @@ export default plugin.defineWindow((ctx: Any) => {
     bump()
   }
 
-  async function rpc(method: string, rawInput: Any = {}): Promise<Any> {
+  async function rpc(method: string, rawInput: Any = {}, seq?: number): Promise<Any> {
     const input =
       adminToken && rawInput && typeof rawInput === "object" && !Array.isArray(rawInput) && !("token" in rawInput)
         ? { ...rawInput, token: adminToken }
         : rawInput
     try {
       const res = await Server.RpcAsync("rooms", method, input)
+      if (seq !== undefined && seq !== refreshSeq) return null
       if (!res.ok) {
         const detail = res.json?.message || res.json?.error || res.text
         lastError = `RPC ${method} 失败（${res.status}）${detail ? ": " + String(detail).slice(0, 200) : res.error ? ": " + res.error : ""}`
@@ -189,7 +212,8 @@ export default plugin.defineWindow((ctx: Any) => {
       const body = res.json ?? {}
       return body.output ?? body
     } catch (error) {
-      lastError = error instanceof Error ? error.message : String(error)
+      if (seq !== undefined && seq !== refreshSeq) return null
+      lastError = `RPC ${method} 失败：${error instanceof Error ? error.message : String(error)}`
       bump()
       return null
     }
@@ -208,7 +232,7 @@ export default plugin.defineWindow((ctx: Any) => {
       const isTest = d.category === "player_test"
       const room = (overview.rooms ?? []).find((r: Any) => r.id === d.roomId)
       const openDecision = () => {
-        void selectRoom(d.roomId, "decisions")
+        void selectRoom(d.roomId, "decisions", d.id)
         try {
           Layout.OpenPanel("rooms")
         } catch {}
@@ -243,7 +267,7 @@ export default plugin.defineWindow((ctx: Any) => {
   async function refresh(roomId: string = selectedRoomId, force = false) {
     const seq = ++refreshSeq
     let errorCleared = false
-    const ov = await rpc("overview")
+    const ov = await rpc("overview", {}, seq)
     if (seq !== refreshSeq) return
     if (!ov) return
     // A successful poll clears a stale connection banner (e.g. shown during plugin hot-reload).
@@ -251,10 +275,9 @@ export default plugin.defineWindow((ctx: Any) => {
       lastError = ""
       errorCleared = true
     }
-    overview = ov
     let nextState = state
     if (roomId) {
-      const s = await rpc("getRoomState", { roomId })
+      const s = await rpc("getRoomState", { roomId }, seq)
       if (seq !== refreshSeq || roomId !== selectedRoomId) return
       if (s) {
         nextState = s
@@ -267,6 +290,8 @@ export default plugin.defineWindow((ctx: Any) => {
       nextState = null
     }
     if (roomId !== selectedRoomId) return
+    overview = ov
+    if (!ov.pendingDecisions?.length) showInbox = false
     const sig = JSON.stringify([overview, nextState])
     if (!force && sig === lastSig) {
       if (errorCleared) bump()
@@ -274,11 +299,13 @@ export default plugin.defineWindow((ctx: Any) => {
     }
     lastSig = sig
     state = nextState
+    activity = indexActivity(state)
     cleanupTestTerminals(nextState)
     if (nextState?.members) {
       const valid = new Set(nextState.members.map((m: Any) => m.id))
       const filtered: Record<string, boolean> = {}
       for (const [id, on] of Object.entries(selectedTargets)) if (valid.has(id)) filtered[id] = on
+      if (!valid.size) showTargets = false
       if (Object.values(selectedTargets).some(Boolean) && !Object.values(filtered).some(Boolean)) {
         passiveNote = true
         lastError = "所选成员已离开，已切换为仅记录。请重新选择收件人。"
@@ -289,7 +316,7 @@ export default plugin.defineWindow((ctx: Any) => {
     bump()
   }
 
-  async function selectRoom(roomId: string, targetTab: string = "chat") {
+  async function selectRoom(roomId: string, targetTab: string = "chat", decisionId = "") {
     if (selectedRoomId !== roomId) {
       if (selectedRoomId) {
         const text = messageEditor.Text()
@@ -303,7 +330,21 @@ export default plugin.defineWindow((ctx: Any) => {
       selectedTargets = draft?.targets ?? {}
       passiveNote = draft?.passive ?? false
       selectedRoomId = roomId
+      candidateSearch.SetText("")
+      candidateLimit = 5
+      historyLimit = 10
+      confirmExitManaged = false
+      confirmDemoteId = ""
+      confirmRemoveId = ""
+      expandedMessages = {}
     }
+    showInbox = false
+    showMenu = false
+    showTargets = false
+    messageActions = ""
+    showNewRoom = false
+    focusedDecision = decisionId
+    expandedDecision = decisionId
     showRoomList = false
     confirmArchiveId = ""
     confirmDeleteId = ""
@@ -479,6 +520,7 @@ export default plugin.defineWindow((ctx: Any) => {
           return
         }
         if (messageEditor.Text().trim() === text && passiveNote === passive && JSON.stringify(selectedTargets) === recipients) {
+          showTargets = false
           messageEditor.SetText("")
           selectedTargets = {}
           passiveNote = false
@@ -724,12 +766,31 @@ export default plugin.defineWindow((ctx: Any) => {
     )
   }
 
+  function navigate(next: string) {
+    tab = next
+    showMenu = false
+    showTargets = false
+    messageActions = ""
+    showRoomList = false
+    showNewRoom = false
+    bump()
+  }
+
   function roomBar(view: Any) {
     const rooms: Any[] = overview?.rooms ?? []
     const archived: Any[] = overview?.archivedRooms ?? []
     const pendingByRoom: Record<string, number> = {}
     for (const d of overview?.pendingDecisions ?? []) pendingByRoom[d.roomId] = (pendingByRoom[d.roomId] ?? 0) + 1
-    const current = rooms.find((r: Any) => r.id === selectedRoomId)
+    const current = rooms.find((r: Any) => r.id === selectedRoomId) ?? state?.room
+    const members: Any[] = state?.members ?? []
+    const active = members.filter(m => memberStatus(m).busy).length
+    const memberLabel = members.length ? `${members.length} 位成员${active ? ` · ${active} 人执行中` : ""}` : "＋ 添加成员"
+    const openList = () => {
+      showRoomList = !showRoomList
+      showMenu = showTargets = showNewRoom = false
+      confirmArchiveId = confirmDeleteId = ""
+      bump()
+    }
     const query = roomSearchEditor.Text().trim().toLowerCase()
     const filtered = query ? rooms.filter((r: Any) => String(r.name).toLowerCase().includes(query)) : rooms
 
@@ -829,33 +890,31 @@ export default plugin.defineWindow((ctx: Any) => {
 
     return ui.col({ w: "full", gap: 6 }, [
       ui.row({ gap: 6, align: "center", w: "full" }, [
+        tab !== "chat" && current ? ui.button({
+          key: "tab-chat", text: "‹ 群聊", size: "small", variant: "ghost", onPress: () => navigate("chat"),
+        }) : null,
+        ui.col({ grow: 1, minW: 0, gap: 2 }, [
+          ui.box({ key: "room-selector", w: "full", cursor: "pointer", help: "切换或管理房间", onPress: openList }, [
+            ui.row({ w: "full", gap: 4, align: "center" }, [
+              ui.text(current?.name ?? "选择房间", { size: 16, weight: "semibold", truncate: true, color: "text-strong" }),
+              ui.text(showRoomList ? "▴" : "▾", { size: 11, color: "text-weak" }),
+            ]),
+          ]),
+          state && tab === "chat" ? ui.box({
+            key: "tab-members", cursor: "pointer", help: "查看成员和会话", onPress: () => navigate("members"),
+          }, [ui.text(memberLabel, { size: 11, color: active ? "status-success" : "text-weak" })]) : null,
+          state && tab !== "chat" ? ui.text(tab === "members" ? "成员管理" : "决策与验收", { size: 11, color: "text-weak" }) : null,
+        ]),
+        showRoomList || showNewRoom || !current ? ui.button({
+          key: "new-room-toggle", text: showNewRoom ? "收起" : "＋ 新建", size: "small", variant: "ghost",
+          onPress: () => { showNewRoom = !showNewRoom; showRoomList = showMenu = false; bump() },
+        }) : null,
         ui.button({
-          key: "room-selector",
-          text: `${current?.name ?? "选择房间"} ▾`,
-          size: "small",
-          variant: "outline",
-          grow: 1,
-          help: "切换 / 归档 / 删除房间",
-          onPress: () => {
-            showRoomList = !showRoomList
-            showNewRoom = false
-            confirmArchiveId = ""
-            confirmDeleteId = ""
-            bump()
-          },
-        }),
-        ui.button({
-          key: "new-room-toggle",
-          text: showNewRoom ? "收起" : "＋ 新建",
-          size: "small",
-          variant: "outline",
-          onPress: () => {
-            showNewRoom = !showNewRoom
-            showRoomList = false
-            bump()
-          },
+          key: "room-menu", text: showMenu ? "收起" : "•••", size: "small", variant: "ghost", help: "房间操作、自动唤醒与刷新",
+          onPress: () => { showMenu = !showMenu; showRoomList = showNewRoom = showTargets = false; bump() },
         }),
       ]),
+      showMenu ? roomMenu(view) : null,
       roomList,
       showNewRoom
         ? ui.col({ w: "full", gap: 6, px: 8, py: 8, radius: 8, fill: "surface-1", border: "border-weak", borderWidth: 1 }, [
@@ -886,11 +945,24 @@ export default plugin.defineWindow((ctx: Any) => {
     const members = state?.members ?? []
     const byId = new Map<string, Any>(members.map((m: Any) => [m.id, m]))
     const nameOf = (id: string) => byId.get(id)?.name ?? id?.slice?.(0, 10) ?? "system"
-    if (messages.length === 0) return ui.text("还没有消息", { size: 12, color: "text-weak" })
+    if (messages.length === 0) return ui.col({ w: "full", gap: 5, px: 12, py: 16, align: "center" }, [
+      ui.text("还没有消息", { size: 14, weight: "semibold" }),
+      ui.text(members.length ? "选择成员定向发送，或直接发给全员。" : "先添加会话成员，或开启「仅记录」写下想法。", { size: 12, color: "text-weak", wrap: true }),
+    ])
     const nodes: Any[] = []
     let prev: Any = null
+    let day = ""
 
     for (const m of messages) {
+      const date = new Date(m.createdAt)
+      const nextDay = date.toDateString()
+      if (nextDay !== day) {
+        day = nextDay
+        prev = null
+        nodes.push(ui.row({ key: `day-${m.id}`, w: "full", justify: "center", py: 4 }, [
+          ui.badge({ text: date.toLocaleDateString("zh-CN"), variant: "neutral" }),
+        ]))
+      }
       if (m.senderKind === "system") {
         nodes.push(ui.text(m.text, { key: `sys-${m.id}`, size: 11, color: "text-weak", wrap: true, textAlign: "center", w: "full", px: 8, py: 2 }))
         prev = { key: "system", time: Number(m.createdAt), kind: m.kind }
@@ -898,7 +970,7 @@ export default plugin.defineWindow((ctx: Any) => {
       }
 
       const senderMember = m.senderKind === "member" ? byId.get(m.senderMemberId) : null
-      const who = m.senderKind === "human" ? "我（人类）" : nameOf(m.senderMemberId)
+      const who = m.senderKind === "human" ? "我" : nameOf(m.senderMemberId)
       const senderKey = m.senderKind === "member" ? `m:${m.senderMemberId}` : "human"
       const t = Number(m.createdAt)
       const groupStart = !prev || prev.key !== senderKey || t - prev.time > 120000 || prev.kind === "artifact" || m.kind === "artifact"
@@ -907,7 +979,7 @@ export default plugin.defineWindow((ctx: Any) => {
       const targetIds: string[] = m.targets ?? []
       const targetMembers = targetIds.map((id) => byId.get(id)).filter(Boolean)
       const allMembers = members.length > 0 && targetIds.length === members.length && members.every((m: Any) => targetIds.includes(m.id))
-      const time = new Date(m.createdAt).toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" })
+      const time = date.toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" })
       const whoNode = senderMember
         ? ui.box(
             {
@@ -917,34 +989,30 @@ export default plugin.defineWindow((ctx: Any) => {
               help: `点击打开会话：${senderMember.name} · ${workspaceName(senderMember.agent?.directory)}`,
               onPress: view.Handler(() => openSession(senderMember.agent?.sessionId)),
             },
-            [ui.text(senderMember.name, { size: 13, weight: "semibold", color: "text-strong" })],
+            [ui.text(senderMember.name, { size: 13, weight: "semibold", color: "text-strong", truncate: true, maxW: 136 })],
           )
         : ui.text(who, { size: 13, weight: "semibold", color: "text-strong" })
 
       const kindBadge = m.kind === "artifact" ? ui.badge({ text: "产物", variant: "success" }) : null
 
       let notifyLine: Any = null
-      if (targetIds.length > 0) {
+      if (targetIds.length > 0 && !allMembers) {
         const mentionNodes: Any[] = []
-        if (allMembers) {
-          mentionNodes.push(ui.text(`全部成员 · ${members.length} 人`, { size: 12, color: "text-interactive", weight: "semibold" }))
-        } else {
-          for (const tm of targetMembers.slice(0, 3)) {
-            mentionNodes.push(
-              ui.box(
-                {
-                  key: `to-${m.id}-${tm.id}`,
-                  cursor: "pointer",
-                  help: `打开会话：${tm.name} · ${workspaceName(tm.agent?.directory)}`,
-                  onPress: view.Handler(() => openSession(tm.agent?.sessionId)),
-                },
-                [ui.text(`@${tm.name}`, { size: 12, color: "text-interactive", weight: "semibold" })],
-              ),
-            )
-          }
-          if (targetMembers.length > 3) mentionNodes.push(ui.text(`+${targetMembers.length - 3}`, { size: 12, color: "text-weak" }))
+        for (const tm of targetMembers.slice(0, 3)) {
+          mentionNodes.push(
+            ui.box(
+              {
+                key: `to-${m.id}-${tm.id}`,
+                cursor: "pointer",
+                help: `打开会话：${tm.name} · ${workspaceName(tm.agent?.directory)}`,
+                onPress: view.Handler(() => openSession(tm.agent?.sessionId)),
+              },
+              [ui.text(`@${tm.name}`, { size: 12, color: "text-interactive", weight: "semibold" })],
+            ),
+          )
         }
-        notifyLine = ui.row({ gap: 6, align: "center", w: "full" }, [
+        if (targetMembers.length > 3) mentionNodes.push(ui.text(`+${targetMembers.length - 3}`, { size: 12, color: "text-weak" }))
+        notifyLine = ui.row({ gap: 6, align: "center", w: "full", wrap: true }, [
           ui.text("通知", { size: 11, color: "text-weak" }),
           ...mentionNodes,
         ])
@@ -981,11 +1049,26 @@ export default plugin.defineWindow((ctx: Any) => {
                   ui.text(time, { size: 11, color: "text-weak" }),
                   kindBadge,
                   ui.spacer(),
+                ])
+              : null,
+            notifyLine,
+            ui.row({ w: "full", gap: 2, align: "start" }, [
+              ui.col({ grow: 1, minW: 0 }, [
+                ui.markdown({ key: `md-${m.id}`, source: displayText, size: "small", selectable: true, highlights: highlights.length ? highlights : undefined }),
+              ]),
+              ui.box({
+                key: `actions-${m.id}`, cursor: "pointer", px: 4, py: 2, help: "消息操作",
+                onPress: () => { messageActions = messageActions === m.id ? "" : m.id; bump() },
+              }, [ui.text("···", { size: 12, color: "text-weaker" })]),
+            ]),
+            messageActions === m.id
+              ? ui.row({ w: "full", gap: 4, align: "center" }, [
+                  allMembers ? ui.text("已通知全员", { size: 11, color: "text-weak" }) : null,
                   ui.button({
                     key: `copy-${m.id}`,
                     text: "复制",
                     size: "small",
-                    variant: "outline",
+                    variant: "ghost",
                     help: "复制这条消息的完整原文",
                     onPress: view.Handler(() => copyMessage(String(m.text ?? ""))),
                   }),
@@ -994,15 +1077,13 @@ export default plugin.defineWindow((ctx: Any) => {
                         key: `cont-${m.id}`,
                         text: "继续",
                         size: "small",
-                        variant: "outline",
+                        variant: "ghost",
                         help: `唤醒 ${senderMember.name} 继续刚才承诺的下一步`,
                         onPress: view.Handler(() => continueMember(senderMember.id, senderMember.name)),
                       })
                     : null,
                 ])
               : null,
-            notifyLine,
-            ui.markdown({ key: `md-${m.id}`, source: displayText, size: "small", selectable: true, highlights: highlights.length ? highlights : undefined }),
             isLong
               ? ui.row({ gap: 6, align: "center", w: "full" }, [
                   ui.button({
@@ -1027,65 +1108,81 @@ export default plugin.defineWindow((ctx: Any) => {
   function composer(view: Any) {
     const members = state?.members ?? []
     const allTo = Object.keys(selectedTargets).filter((k) => selectedTargets[k])
-    return ui.col({ w: "full", gap: 6, px: 10, py: 8, border: "border-weak", borderWidth: 1, radius: 8, fill: "surface-1" }, [
-      ui.row({ gap: 4, align: "center", w: "full", wrap: true }, [
-        ui.text("发给：", { size: 11, color: "text-weak" }),
-        ...members.map((m: Any) => {
-          const st = memberStatus(m)
-          const selected = !!selectedTargets[m.id]
-          return ui.box(
-            {
-              key: `target-${m.id}`,
-              px: 8,
-              py: 4,
-              radius: 12,
-              border: selected ? "accent" : "border-weak",
-              borderWidth: 1,
-              fill: selected ? "accent-subtle" : "surface-2",
-              cursor: "pointer",
-              help: `${st.label} · ${st.detail} · 工作区：${m.agent?.directory ?? "未记录工作区"}`,
-              onPress: view.Handler(() => {
-                passiveNote = false
-                selectedTargets = { ...selectedTargets, [m.id]: !selectedTargets[m.id] }
-                bump()
-              }),
-            },
-            [
-              ui.row({ gap: 4, align: "center" }, [
-                st.busy ? ui.text("●", { size: 9, color: "status-success" }) : null,
-                ui.text(`@${m.name}`, { size: 11, weight: selected ? "semibold" : "regular", color: selected ? "text-strong" : "text-base" }),
-              ]),
-            ],
-          )
-        }),
-        allTo.length === 0
-          ? ui.text(passiveNote ? "仅记录" : "默认 @所有人", { size: 11, color: passiveNote ? "text-weak" : "status-success", truncate: true })
-          : ui.text("只唤醒所选成员", { size: 11, color: "status-success", truncate: true }),
-      ]),
+    const names = members.filter((m: Any) => selectedTargets[m.id]).map((m: Any) => m.name)
+    return ui.col({ w: "full", gap: 5, py: 4 }, [
+      ui.divider(),
+      showTargets && members.length ? ui.col({ w: "full", maxH: 120, scrollY: true, gap: 4 }, [
+        ui.row({ gap: 4, align: "center", w: "full", wrap: true }, [
+          ui.button({ key: "target-all", text: "全员", size: "small", variant: !allTo.length && !passiveNote ? "primary" : "ghost",
+            onPress: () => { selectedTargets = {}; passiveNote = false; showTargets = false; bump() } }),
+
+          ...members.map((m: Any) => {
+            const st = memberStatus(m)
+            const selected = !!selectedTargets[m.id]
+            return ui.box(
+              {
+                key: `target-${m.id}`,
+                px: 8,
+                py: 4,
+                radius: 12,
+                border: selected ? "accent" : "border-weak",
+                borderWidth: 1,
+                fill: selected ? "accent-subtle" : "surface-2",
+                cursor: "pointer",
+                help: `${st.label} · ${st.detail} · 工作区：${m.agent?.directory ?? "未记录工作区"}`,
+                onPress: view.Handler(() => {
+                  passiveNote = false
+                  selectedTargets = { ...selectedTargets, [m.id]: !selectedTargets[m.id] }
+                  bump()
+                }),
+              },
+              [
+                ui.row({ gap: 4, align: "center" }, [
+                  st.busy ? ui.text("●", { size: 9, color: "status-success" }) : null,
+                  ui.text(`@${m.name}`, { size: 11, weight: selected ? "semibold" : "regular", color: selected ? "text-strong" : "text-base" }),
+                ]),
+              ],
+            )
+          }),
+        ]),
+      ]) : null,
       ui.field({
         key: `composer-${selectedRoomId}`,
         editor: messageEditor,
-        placeholder: passiveNote ? "写下房间记录，不唤醒成员…" : allTo.length ? "输入消息，唤醒所选成员…" : "输入消息，默认唤醒全员…",
+        placeholder: passiveNote ? "仅记录，不唤醒成员…" : allTo.length ? "发送给所选成员…" : "发给全员…",
         multiline: true,
         w: "full",
         onSubmit: view.Handler((ev: Any) => { void sendMessage(ev.text) }),
       }),
       ui.row({ gap: 6, align: "center", w: "full", wrap: true }, [
-        ui.text(isWindows ? "Ctrl+Enter 发送" : "Mod+Enter 发送", { size: 10, color: "text-weak" }),
+        ui.button({
+          key: "toggle-targets", text: showTargets ? "完成" : passiveNote ? "@" : !members.length ? "＋ 成员" : allTo.length ? `@ ${allTo.length} 人` : "@ 全员",
+          size: "small", variant: allTo.length || showTargets ? "outline" : "ghost",
+          help: names.join("、") || "选择要唤醒的成员",
+          onPress: () => {
+            if (!members.length) return navigate("members")
+            showTargets = !showTargets
+            showMenu = showRoomList = showNewRoom = false
+            bump()
+          },
+        }),
         ui.button({
           text: passiveNote ? "✓ 仅记录" : "仅记录",
           size: "small",
           variant: passiveNote ? "primary" : "ghost",
           help: "开启后只写入房间记录，不唤醒任何人（会清空已选 @ 目标）",
-          onPress: () => { passiveNote = !passiveNote; if (passiveNote) selectedTargets = {}; bump() },
+          onPress: () => { showTargets = false; passiveNote = !passiveNote; if (passiveNote) selectedTargets = {}; bump() },
         }),
         ui.spacer(),
-        ui.button({ text: sending ? "发送中…" : passiveNote ? "保存记录" : allTo.length ? `发送给 ${allTo.length} 人` : "发送", size: "small", variant: "primary", disabled: busy || sending || !messageEditor.Text().trim(), onPress: view.Handler(() => sendMessage()) }),
+        ui.button({ key: "send-message", help: isWindows ? "Ctrl+Enter 发送" : "Mod+Enter 发送", text: sending ? "发送中…" : passiveNote ? "保存记录" : "发送", size: "small", variant: "primary", disabled: busy || sending || !messageEditor.Text().trim(), onPress: view.Handler(() => sendMessage()) }),
       ]),
     ])
   }
 
   function chatTab(view: Any) {
+    const messages = state?.messages ?? []
+    const index = atBottom ? -1 : messages.findIndex((m: Any) => m.id === readingAnchor)
+    const unread = index < 0 ? 0 : messages.length - index - 1
     return ui.col({ w: "full", grow: 1, minH: 0, gap: 6 }, [
       ui.col(
         {
@@ -1101,17 +1198,18 @@ export default plugin.defineWindow((ctx: Any) => {
           onScroll: view.Handler((ev: Any) => {
             const nearBottom = (ev.maxY ?? 0) - (ev.y ?? 0) <= 80
             if (nearBottom !== atBottom) {
+              readingAnchor = nearBottom ? "" : messages[messages.length - 1]?.id ?? ""
               atBottom = nearBottom
               bump()
             }
           }),
         },
-        [messageList(view)],
+        [view.Memo("chat-messages", changed.Version(), () => messageList(view))],
       ),
       !atBottom
         ? ui.row({ w: "full", justify: "center" }, [
             ui.button({
-              text: "↓ 回到底部",
+              text: unread ? `↓ ${unread} 条新消息` : "↓ 回到底部",
               size: "small",
               variant: "outline",
               onPress: view.Handler(() => {
@@ -1126,6 +1224,19 @@ export default plugin.defineWindow((ctx: Any) => {
     ])
   }
 
+  function pageControls(total: number, limit: number, initial: number, update: (n: number) => void) {
+    if (total <= initial) return null
+    return ui.row({ w: "full", justify: "center", gap: 6 }, [
+      total > limit ? ui.button({
+        text: `再显示 ${Math.min(10, total - limit)} 条`, size: "small", variant: "outline",
+        onPress: () => { update(limit + 10); bump() },
+      }) : null,
+      limit > initial ? ui.button({
+        text: "收起", size: "small", variant: "ghost", onPress: () => { update(initial); bump() },
+      }) : null,
+    ])
+  }
+
   function membersTab(view: Any) {
     const members = state?.members ?? []
     const busyIds = new Set(members.map((m: Any) => m.sessionId ?? m.agent?.sessionId))
@@ -1136,7 +1247,11 @@ export default plugin.defineWindow((ctx: Any) => {
       sessions = []
     }
     const allCandidates = sessions.filter((s: Any) => s && !busyIds.has(s.id))
-    const candidates = showAllCandidates ? allCandidates : allCandidates.slice(0, 5)
+    const query = candidateSearch.Text().trim().toLowerCase()
+    const matches = query ? allCandidates.filter((s: Any) =>
+      [s.title, s.id, s.directory ?? s.location?.directory].some(value => String(value ?? "").toLowerCase().includes(query))
+    ) : allCandidates
+    const candidates = matches.slice(0, candidateLimit)
 
     const joinDrop = ui.dropZone(
       {
@@ -1224,7 +1339,7 @@ export default plugin.defineWindow((ctx: Any) => {
                 ui.text(roleLabel, { size: 10, color: m.role === "manager" ? "accent" : "text-weak" }),
                 ui.spacer(),
                 ui.text("●", { size: 9, color: st.busy ? "status-success" : "text-weaker" }),
-                ui.text(st.busy ? "工作中" : "空闲", { size: 10, color: st.busy ? "status-success" : st.label === "阻塞" || st.label === "待决策" ? "status-warning" : "text-weak" }),
+                ui.text(st.label, { size: 10, color: st.color }),
               ]),
               ui.text(workspaceName(m.agent?.directory), { size: 11, color: "text-weak", truncate: true, help: m.agent?.directory ?? "未记录工作区" }),
               st.detail && st.detail !== "等待任务" ? ui.text(st.detail, { size: 11, color: "text-weak", wrap: true, maxLines: 2, help: st.detail }) : null,
@@ -1281,7 +1396,14 @@ export default plugin.defineWindow((ctx: Any) => {
         ])
       }),
       ui.divider(),
-      ui.text(`可加入会话 · ${allCandidates.length}`, { size: 11, weight: "semibold", color: "text-weak" }),
+      ui.row({ w: "full", align: "center", gap: 6 }, [
+        ui.text("可加入会话", { size: 13, weight: "semibold", grow: 1 }),
+        ui.badge({ text: query ? `${matches.length} / ${allCandidates.length}` : String(allCandidates.length), variant: "neutral" }),
+      ]),
+      query || allCandidates.length > 5 ? ui.field({
+        key: "candidate-search", editor: candidateSearch, placeholder: "搜索会话名称、工作区或 ID", w: "full", size: "small",
+      }) : null,
+      joinDrop,
       ...candidates.map((s: Any) =>
         ui.col({ key: `cand-${s.id}`, w: "full", gap: 2, px: 8, py: 6, radius: 6, fill: "surface-2" }, [
           ui.row({ gap: 8, align: "center", w: "full" }, [
@@ -1304,18 +1426,8 @@ export default plugin.defineWindow((ctx: Any) => {
           ]),
         ]),
       ),
-      candidates.length === 0 ? ui.text("没有其他可加入的会话", { size: 11, color: "text-weak" }) : null,
-      allCandidates.length > 5
-        ? ui.row({ w: "full", justify: "center" }, [
-            ui.button({
-              text: showAllCandidates ? "收起" : `展开全部（${allCandidates.length}）`,
-              size: "small",
-              variant: "ghost",
-              onPress: () => { showAllCandidates = !showAllCandidates; bump() },
-            }),
-          ])
-        : null,
-      joinDrop,
+      candidates.length === 0 ? ui.text(query ? "没有匹配的会话" : "没有其他可加入的会话", { size: 11, color: "text-weak" }) : null,
+      pageControls(matches.length, candidateLimit, 5, n => { candidateLimit = n }),
     ])
   }
 
@@ -1324,6 +1436,8 @@ export default plugin.defineWindow((ctx: Any) => {
     const members = state?.members ?? []
     const nameOf = (id: string) => members.find((m: Any) => m.id === id)?.name ?? id?.slice?.(0, 10) ?? "system"
     const pending = decisions.filter((d: Any) => d.state === "pending")
+    const focusIndex = pending.findIndex((d: Any) => d.id === focusedDecision)
+    const focused = focusIndex >= 0 ? pending.splice(focusIndex, 1)[0] : null
     const resolved = decisions.filter((d: Any) => d.state !== "pending")
     const stage = state?.stage
     const lastCheck = (state?.stageChecks ?? [])[0] ?? null
@@ -1670,19 +1784,56 @@ export default plugin.defineWindow((ctx: Any) => {
         isPending && decisionNoteKey === `${d.id}:__reject__` ? noteInput(d, "reject") : null,
       ])
     }
-    return ui.col({ w: "full", grow: 1, minH: 0, gap: 8, scrollY: true }, [
+    return ui.col({ key: `decisions-${focused?.id ?? "all"}`, w: "full", grow: 1, minH: 0, gap: 8, scrollY: true }, [
+      focused ? card(focused) : null,
       stageCard,
-      pending.length === 0 ? ui.text("暂无待决策事项", { size: 12, color: "text-weak" }) : null,
+      !focused && !pending.length ? ui.text("当前房间暂无待处理事项", { size: 12, color: "text-weak" }) : null,
       ...pending.map(card),
-      resolved.length > 0 ? ui.text("已处理", { size: 12, weight: "semibold", color: "text-weak" }) : null,
-      ...resolved.slice(0, 10).map(card),
+      resolved.length ? ui.text(`已处理 · ${resolved.length}`, { size: 12, weight: "semibold", color: "text-weak" }) : null,
+      ...resolved.slice(0, historyLimit).map(card),
+      pageControls(resolved.length, historyLimit, 10, n => { historyLimit = n }),
     ])
   }
 
-  function roomHeader(view: Any, pendingCount: number) {
+  function decisionKind(d: Any) {
+    return d.category === "player_test" ? "玩家测试" : d.category === "stage_acceptance" ? "阶段验收" : "待决策"
+  }
+
+  function inbox(view: Any, pending: Any[]) {
+    const groups = new Map<string, Any[]>()
+    const rooms = new Map<string, string>((overview.rooms ?? []).map((room: Any) => [room.id, room.name]))
+    for (const item of pending) {
+      const group = groups.get(item.roomId) ?? []
+      group.push(item)
+      groups.set(item.roomId, group)
+    }
+    return ui.col({ key: "inbox", w: "full", grow: 1, minH: 0, gap: 10, scrollY: true }, [
+      ...Array.from(groups, ([roomId, items]) =>
+        ui.col({ key: `inbox-${roomId}`, w: "full", gap: 8, px: 10, py: 10, radius: 10, fill: "surface-1", border: "border-weak", borderWidth: 1 }, [
+          ui.row({ w: "full", align: "center", gap: 6 }, [
+            ui.text(rooms.get(roomId) || roomId, { size: 14, weight: "semibold", grow: 1, truncate: true }),
+            ui.badge({ text: `${items.length} 待处理`, variant: "warning" }),
+          ]),
+          ...items.map(d => ui.box({
+            key: `inbox-item-${d.id}`, w: "full", px: 9, py: 8, radius: 7, fill: "surface-2", cursor: "pointer",
+            help: d.title, onPress: view.Handler(() => selectRoom(roomId, "decisions", d.id)),
+          }, [
+            ui.row({ w: "full", align: "center", gap: 8 }, [
+              ui.col({ grow: 1, minW: 0, gap: 3 }, [
+                ui.text(decisionKind(d), { size: 11, color: "status-warning" }),
+                ui.text(d.test?.objective || d.title, { size: 13, weight: "semibold", wrap: true, maxLines: 2 }),
+              ]),
+              ui.text("查看 ›", { size: 11, color: "text-weak" }),
+            ]),
+          ])),
+        ])
+      ),
+    ])
+  }
+
+  function roomMenu(view: Any) {
     const room = state?.room
     const run = state?.run
-    if (!room) return null
     const directories = Array.from(
       new Set((state?.members ?? []).map((m: Any) => m.agent?.directory).filter((d: Any) => typeof d === "string" && d.length > 0) as string[]),
     )
@@ -1703,14 +1854,15 @@ export default plugin.defineWindow((ctx: Any) => {
         : waiting
           ? undefined
           : () => controlRun("resumeRun")
-    const roster = (state.members ?? []).map((member: Any) => ({ member, status: memberStatus(member) }))
-    const active = roster.filter((entry: Any) => entry.status.busy).length
-    return ui.col({ w: "full", gap: 8, px: 10, py: 8, radius: 10, fill: "surface-1", border: "border-weak", borderWidth: 1 }, [
-      ui.row({ w: "full", gap: 6, align: "center", wrap: true }, [
-        ui.text(`成员 ${roster.length}`, { size: 13, weight: "semibold", color: "text-strong" }),
-        ui.text(`${active} 执行中`, { size: 11, color: active ? "status-success" : "text-weak" }),
-        ui.spacer(),
-        ui.badge({ text: room.mode === "managed" ? "管理模式" : "自由模式", variant: room.mode === "managed" ? "accent" : "neutral" }),
+    return ui.col({ gap: 6, w: "full", fill: "surface-1", radius: 8, px: 8, py: 8 }, [
+      ui.row({ gap: 4, w: "full", align: "center", wrap: true }, [
+        room ? ui.button({ key: "menu-members", text: "成员", size: "small", variant: "ghost", onPress: () => navigate("members") }) : null,
+        room ? ui.button({ key: "tab-decisions", text: "决策与验收", size: "small", variant: "ghost", onPress: () => navigate("decisions") }) : null,
+        ui.button({ text: "新建房间", size: "small", variant: "ghost", onPress: () => { showMenu = false; showNewRoom = true; bump() } }),
+        ui.button({ text: "刷新", size: "small", variant: "ghost", onPress: view.Handler(() => { showMenu = false; bump(); return refresh() }) }),
+      ]),
+      room ? ui.row({ w: "full", align: "center", gap: 6, wrap: true }, [
+        ui.text(room.mode === "managed" ? "管理模式" : "自由模式", { color: "text-weak", size: 11, grow: 1 }),
         directories.length > 1
           ? ui.text(`⚠ ${directories.length} 个工作区`, { size: 10, color: "status-warning", help: directories.join("\n") })
           : null,
@@ -1722,36 +1874,27 @@ export default plugin.defineWindow((ctx: Any) => {
           help: autoHelp,
           onPress: autoPress ? view.Handler(autoPress) : undefined,
         }),
-      ]),
-      roster.length
-        ? ui.col({ w: "full", maxH: 88, scrollY: true }, [
-            ui.row({ gap: 5, align: "center", w: "full", wrap: true }, roster.map(({ member: m, status: st }: Any) =>
-              ui.box({
-                key: `mst-${m.id}`, px: 7, py: 4, radius: 6, maxW: 156,
-                fill: st.busy ? "accent-subtle" : "surface-2", cursor: "pointer",
-                help: `${m.name} · ${st.detail} · ${m.agent?.directory ?? "未记录工作区"} · 打开会话`,
-                onPress: view.Handler(() => openSession(m.agent?.sessionId)),
-              }, [
-                ui.row({ gap: 4, align: "center" }, [
-                  ui.text(m.name, { size: 11, maxW: 88, truncate: true, weight: "semibold" }),
-                  ui.text(st.label, { size: 10, color: st.busy ? "status-success" : "text-weak" }),
-                ]),
-              ])
-            )),
-          ])
-        : ui.button({ text: "添加会话成员", size: "small", variant: "outline", onPress: () => { tab = "members"; bump() } }),
-      ui.divider(),
-      ui.row({ gap: 6, align: "center", w: "full" }, [
-        ...["chat:群聊", "members:成员", "decisions:待决策"].map((pair) => {
-          const [id, label] = pair.split(":")
-          return ui.button({
-            key: `tab-${id}`,
-            text: id === "decisions" && pendingCount ? `${label} ${pendingCount}` : label,
-            size: "small",
-            variant: tab === id ? "primary" : "ghost",
-            onPress: () => { tab = id; bump() },
-          })
-        }),
+      ]) : null,
+    ])
+  }
+
+  function pendingBar(view: Any, items: Any[]) {
+    if (!items.length || showRoomList || showNewRoom || showMenu) return null
+    const first = items.find(item => item.roomId === selectedRoomId) ?? items[0]
+    if (tab === "decisions" && items.every(item => item.roomId === selectedRoomId)) return null
+    return ui.box({
+      key: "toggle-inbox", w: "full", cursor: "pointer", help: "查看全部待处理事项",
+      onPress: view.Handler(() => {
+        if (items.length === 1) return selectRoom(first.roomId, "decisions", first.id)
+        showInbox = true
+        showTargets = false
+        bump()
+      }),
+    }, [
+      ui.row({ w: "full", align: "center", gap: 8, px: 4, py: 3 }, [
+        ui.text(`${items.length} 项待处理`, { size: 12, weight: "semibold", color: "status-warning" }),
+        ui.text(first.test?.objective || first.title, { size: 12, color: "text-weak", grow: 1, truncate: true }),
+        ui.text("›", { size: 14, color: "text-weak" }),
       ]),
     ])
   }
@@ -1761,7 +1904,7 @@ export default plugin.defineWindow((ctx: Any) => {
       return ui.col({ grow: 1, gap: 8, px: 16, py: 16, align: "center", justify: "center" }, [
         ui.text("开始协作", { size: 16, weight: "semibold" }),
         ui.text("进入房间后，添加会话即可开始群聊。", { size: 12, color: "text-weak", wrap: true }),
-        !showNewRoom && !showRoomList ? ui.button({
+        !showNewRoom && !showRoomList && !showMenu ? ui.button({
           text: overview.rooms?.length ? "选择房间" : "创建第一个房间",
           variant: "primary", size: "small",
           onPress: () => { showRoomList = !!overview.rooms?.length; showNewRoom = !showRoomList; bump() },
@@ -1769,22 +1912,7 @@ export default plugin.defineWindow((ctx: Any) => {
       ])
     }
     if (!state) return ui.row({ grow: 1, align: "center", justify: "center", gap: 8 }, [ui.loader(), ui.text("加载房间状态…", { size: 12, color: "text-weak" })])
-    const pendingHere = (state?.decisions ?? []).filter((d: Any) => d.state === "pending")
-    const first = pendingHere[0]
-    return ui.col({ grow: 1, minH: 0, w: "full", gap: 8, px: 4 }, [
-      roomHeader(view, pendingHere.length),
-      first && tab !== "decisions"
-        ? ui.row(
-            { w: "full", px: 10, py: 6, radius: 6, fill: "surface-2", border: "status-warning", borderWidth: 1, gap: 8, align: "center" },
-            [
-              ui.col({ grow: 1, minW: 0, gap: 3 }, [
-                ui.text(`待处理 ${pendingHere.length} · ${first.category === "player_test" ? "玩家测试" : first.category === "stage_acceptance" ? "阶段验收" : "待决策"}`, { size: 11, weight: "semibold", color: "status-warning" }),
-                ui.text(first.test?.objective || first.title, { size: 13, weight: "semibold", color: "text-strong", truncate: true }),
-              ]),
-              ui.button({ text: "去处理", size: "small", variant: "outline", onPress: () => { expandedDecision = first.id; tab = "decisions"; bump() } }),
-            ],
-          )
-        : null,
+    return ui.col({ grow: 1, minH: 0, w: "full" }, [
       tab === "chat" ? chatTab(view) : tab === "members" ? membersTab(view) : decisionsTab(view),
     ])
   }
@@ -1802,92 +1930,23 @@ export default plugin.defineWindow((ctx: Any) => {
         roomSearchEditor.Version(),
         messageEditor.Version(),
         decisionNoteEditor.Version(),
-        selectedRoomId,
-        tab,
-        newRoomMode,
-        showNewRoom,
-        showRoomList,
-        showArchived,
-        confirmArchiveId,
-        confirmDeleteId,
-        confirmExitManaged,
-        confirmDemoteId,
-        confirmRemoveId,
-        showAllCandidates,
-        Object.keys(expandedMessages).filter((k) => expandedMessages[k]).join(","),
-        passiveNote,
-        sending,
-        lastError,
-        busy,
-        expandedDecision,
-        decisionNoteKey,
-        JSON.stringify(selectedTargets),
+        candidateSearch.Version(),
         props.sessionId,
-        overview?.rooms?.length ?? 0,
-        (overview?.archivedRooms ?? []).map((r: Any) => r.id).join(","),
-        state?.messages?.length ?? 0,
-        state?.decisions?.length ?? 0,
-        (state?.decisions ?? []).map((d: Any) => `${d.id}:${d.state}:${d.resolution?.selectedOptionId ?? ""}:${d.resolution?.instruction ?? ""}`).join(","),
-        state?.members?.length ?? 0,
-        state?.run?.state ?? "",
-        state?.run?.usedWakes ?? "",
-        state?.stage?.state ?? "",
-        state?.stage?.revision ?? "",
-        state?.stage?.iteration ?? "",
-        state?.stage?.autoPaused ?? "",
-        state?.stage?.goal ?? "",
-        state?.stage?.criteria?.length ?? 0,
-        state?.stageChecks?.length ?? 0,
-        atBottom,
-        scrollEpoch,
-        runningTestId,
-        Object.entries(testExits)
-          .map(([k, v]) => `${k}:${v ?? "running"}`)
-          .join(","),
-        (overview?.pendingDecisions ?? []).map((d: Any) => d.id).join(","),
-        (state?.members ?? [])
-          .map((m: Any) => {
-            let busy = ""
-            try {
-              busy = Sessions.Get(m.agent?.sessionId)?.busy ? "1" : "0"
-            } catch {}
-            return `${m.id}:${busy}`
-          })
-          .join(","),
-        (state?.tasks ?? []).map((t: Any) => `${t.id}:${t.state}`).join(","),
-        (() => {
-          try {
-            if (tab !== "members") return ""
-            return (Sessions.List() ?? []).map((s: Any) => s.id).join(",")
-          } catch {
-            return ""
-          }
-        })(),
+        currentDirectory,
       ].join("|")
+      statuses.clear()
       const pendingAll: Any[] = overview?.pendingDecisions ?? []
       return view.Memo("rooms-panel", version, () =>
         ui.col({ w: "full", h: "full", minH: 0, align: "center", pad: 10, fill: "bg-base" }, [
           ui.col({ w: "full", maxW: 620, grow: 1, minH: 0, gap: 8 }, [
-            ui.row({ w: "full", gap: 8, align: "center" }, [
-              ui.text(`协作房间 · ${overview.rooms?.length ?? 0}`, { size: 16, weight: "semibold", grow: 1 }),
-              pendingAll.length > 0
-                ? ui.button({
-                    text: `全部待处理 ${pendingAll.length}`,
-                    size: "small",
-                    variant: "outline",
-                    help: "跳到有待决策事项的房间",
-                    onPress: view.Handler(() => {
-                      const d = pendingAll[0]
-                      if (!d) return
-                      void selectRoom(d.roomId, "decisions")
-                    }),
-                  })
-                : null,
-              ui.button({ text: "刷新", size: "small", variant: "ghost", onPress: view.Handler(() => refresh()) }),
-            ]),
+            showInbox ? ui.row({ w: "full", gap: 8, align: "center" }, [
+              ui.button({ key: "close-inbox", text: "‹ 返回房间", size: "small", variant: "ghost", onPress: () => { showInbox = false; bump() } }),
+              ui.text(`全部待处理 · ${pendingAll.length}`, { size: 14, weight: "semibold" }),
+            ]) : roomBar(view),
             errorBanner(),
-            roomBar(view),
-            mainArea(view),
+            showInbox ? null : pendingBar(view, pendingAll),
+            ui.divider(),
+            showInbox ? inbox(view, pendingAll) : mainArea(view),
           ]),
         ]),
       )
@@ -1925,6 +1984,7 @@ export default plugin.defineWindow((ctx: Any) => {
   task.spawn(async () => {
     while (!task.signal.aborted) {
       await task.wait(2.5)
+      if (task.signal.aborted) break
       await refresh()
       let busySig = ""
       try {

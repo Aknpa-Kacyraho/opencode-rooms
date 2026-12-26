@@ -26,6 +26,24 @@ async function setup() {
   return { dir, store, adapter, service, cleanup }
 }
 
+test("room state includes only the newest 100 deliveries without truncating the full history", async () => {
+  const t = await setup()
+  try {
+    const { room, workerA } = await managedRoom(t.service)
+    for (let i = 1; i <= 105; i++) {
+      t.store.run(
+        "INSERT INTO deliveries (id, room_id, member_id, target_session_id, reason, state, created_at, updated_at) VALUES (?, ?, ?, ?, 'mention', 'delivered', ?, ?)",
+        String(i), room.id, workerA.id, workerA.agent.sessionId, i, i,
+      )
+    }
+    const history = t.service.listDeliveries(room.id)
+    assert.ok(history.length >= 105)
+    assert.deepEqual(t.service.getRoomState(room.id).deliveries, history.slice(0, 100))
+  } finally {
+    t.cleanup()
+  }
+})
+
 test("message windows preserve insertion order at identical timestamps", async () => {
   const t = await setup()
   try {
@@ -1670,7 +1688,7 @@ test("default run policy dispatches to 7 workers concurrently; old default run l
   }
 })
 
-test("decision resolution keeps selected option + instruction; getRoomState exposes resolution for handled cards", async () => {
+test("decision resolution keeps selected option + instruction; getRoomState exposes resolution for handled cards", async (ctx) => {
   const t = await setup()
   try {
     const { room, manager, workerA } = await managedRoom(t.service)
@@ -1729,6 +1747,13 @@ test("decision resolution keeps selected option + instruction; getRoomState expo
         }),
       /invalid_option/,
     )
+    const reads = [ctx.mock.method(t.store, "get"), ctx.mock.method(t.store, "all")]
+    const snapshot = t.service.getRoomState(room.id) as any
+    const resolutionReads = reads.flatMap((read) => read.mock.calls.map((call) => call.arguments[0]))
+      .filter((sql) => /\bresolutions\b/i.test(sql))
+    assert.equal(resolutionReads.length, 1)
+    assert.deepEqual(snapshot.decisions.find((d: any) => d.id === testReq.id).resolution, res.resolution)
+    assert.equal(snapshot.decisions.find((d: any) => d.id === d2.id).resolution, null)
   } finally {
     t.cleanup()
   }
