@@ -26,6 +26,23 @@ async function setup() {
   return { dir, store, adapter, service, cleanup }
 }
 
+test("message windows preserve insertion order at identical timestamps", async () => {
+  const t = await setup()
+  try {
+    const room = await t.service.createRoom({ name: "history", mode: "flat" })
+    for (const text of ["first", "second", "third"]) {
+      await t.service.sendMessage({ roomId: room.id, senderKind: "human", text, passive: true })
+    }
+    t.store.run("UPDATE messages SET created_at = 42 WHERE room_id = ?", room.id)
+    const window = (since?: number) => t.service.listMessages(room.id, { since, limit: 2 }).map(m => m.text)
+    assert.deepEqual(window(), ["second", "third"])
+    assert.deepEqual(window(0), ["first", "second"])
+    assert.deepEqual(window(42), [])
+  } finally {
+    t.cleanup()
+  }
+})
+
 async function managedRoom(service: RoomService) {
   const room = await service.createRoom({ name: "project", mode: "managed", objective: "ship it" })
   const manager = await service.addMember(room.id, { runtime: "opencode", sessionId: "ses_manager" }, { role: "manager", name: "manager" })

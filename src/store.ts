@@ -77,6 +77,8 @@ CREATE TABLE IF NOT EXISTS messages (
   created_at INTEGER NOT NULL
 );
 
+CREATE INDEX IF NOT EXISTS idx_messages_room_created ON messages(room_id, created_at);
+
 CREATE TABLE IF NOT EXISTS deliveries (
   id TEXT PRIMARY KEY,
   room_id TEXT NOT NULL,

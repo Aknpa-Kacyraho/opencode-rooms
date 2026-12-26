@@ -97,6 +97,7 @@ export default plugin.defineWindow((ctx: Any) => {
 
   let overview: Any = { rooms: [], pendingDecisions: [], activeRuns: [] }
   let state: Any = null
+  const drafts = new Map<string, { text: string; targets: Record<string, boolean>; passive: boolean }>()
   let selectedRoomId = ""
   let tab = "chat"
   let newRoomMode = "flat"
@@ -141,13 +142,19 @@ export default plugin.defineWindow((ctx: Any) => {
     } catch {}
     const activeStates = ["assigned", "running", "blocked", "waiting_decision", "review"]
     const task = (state?.tasks ?? []).find((t: Any) => t.assignedToMemberId === m.id && activeStates.includes(t.state))
-    const statusMessages = (state?.messages ?? []).filter((msg: Any) => msg.senderMemberId === m.id && msg.kind === "status")
-    const lastStatus = statusMessages.length ? statusMessages[statusMessages.length - 1] : null
+    let lastStatus: Any
+    const messages = state?.messages ?? []
+    for (let i = messages.length - 1; i >= 0; i--) {
+      if (messages[i].senderMemberId === m.id && messages[i].kind === "status") {
+        lastStatus = messages[i]
+        break
+      }
+    }
     if (busy) {
       const detail = task ? `${taskStateLabel(task.state)} · ${task.objective}` : lastStatus ? lastStatus.text : "运行中"
       return { busy: true, label: "执行中", detail }
     }
-    if (task) return { busy: false, label: "空闲", detail: `${taskStateLabel(task.state)} · ${task.objective}` }
+    if (task) return { busy: false, label: task.state === "running" ? "空闲" : taskStateLabel(task.state), detail: `${taskStateLabel(task.state)} · ${task.objective}` }
     if (lastStatus) return { busy: false, label: "空闲", detail: lastStatus.text }
     return { busy: false, label: "空闲", detail: "等待任务" }
   }
@@ -272,6 +279,10 @@ export default plugin.defineWindow((ctx: Any) => {
       const valid = new Set(nextState.members.map((m: Any) => m.id))
       const filtered: Record<string, boolean> = {}
       for (const [id, on] of Object.entries(selectedTargets)) if (valid.has(id)) filtered[id] = on
+      if (Object.values(selectedTargets).some(Boolean) && !Object.values(filtered).some(Boolean)) {
+        passiveNote = true
+        lastError = "所选成员已离开，已切换为仅记录。请重新选择收件人。"
+      }
       selectedTargets = filtered
     }
     notifyPending(overview?.pendingDecisions ?? [])
@@ -279,12 +290,23 @@ export default plugin.defineWindow((ctx: Any) => {
   }
 
   async function selectRoom(roomId: string, targetTab: string = "chat") {
-    selectedRoomId = roomId
+    if (selectedRoomId !== roomId) {
+      if (selectedRoomId) {
+        const text = messageEditor.Text()
+        if (text || passiveNote || Object.values(selectedTargets).some(Boolean)) {
+          drafts.set(selectedRoomId, { text, targets: selectedTargets, passive: passiveNote })
+        } else drafts.delete(selectedRoomId)
+      }
+      const draft = drafts.get(roomId)
+      drafts.delete(roomId)
+      messageEditor.SetText(draft?.text ?? "")
+      selectedTargets = draft?.targets ?? {}
+      passiveNote = draft?.passive ?? false
+      selectedRoomId = roomId
+    }
     showRoomList = false
     confirmArchiveId = ""
     confirmDeleteId = ""
-    selectedTargets = {}
-    passiveNote = false
     tab = targetTab
     state = null
     lastSig = ""
@@ -327,13 +349,7 @@ export default plugin.defineWindow((ctx: Any) => {
         showRoomList = false
         if (selectedRoomId === roomId) {
           const next = (overview?.rooms ?? []).find((r: Any) => r.id !== roomId)
-          if (next) await selectRoom(next.id)
-          else {
-            selectedRoomId = ""
-            state = null
-            lastSig = ""
-            await refresh()
-          }
+          await selectRoom(next?.id ?? "")
         } else await refresh()
       }
     } finally {
@@ -363,7 +379,10 @@ export default plugin.defineWindow((ctx: Any) => {
     try {
       const res = await rpc("deleteRoom", { roomId })
       confirmDeleteId = ""
-      if (res) lastError = ""
+      if (res) {
+        drafts.delete(roomId)
+        lastError = ""
+      }
       await refresh()
     } finally {
       busy = false
@@ -442,18 +461,28 @@ export default plugin.defineWindow((ctx: Any) => {
   }
 
   async function sendMessage(textOverride?: string) {
-    if (!selectedRoomId || sending) return
+    if (!selectedRoomId || busy || sending) return
     const text = (textOverride ?? messageEditor.Text()).trim()
     if (!text) return
+    const roomId = selectedRoomId
+    const passive = passiveNote
+    const recipients = JSON.stringify(selectedTargets)
     sending = true
     bump()
     try {
       const targets = passiveNote ? [] : Object.keys(selectedTargets).filter((k) => selectedTargets[k])
-      const res = await rpc("sendHumanMessage", { roomId: selectedRoomId, text, targets, expectsReply: "yes", passive: passiveNote })
+      const res = await rpc("sendHumanMessage", { roomId, text, targets, expectsReply: "yes", passive })
       if (res) {
-        if (messageEditor.Text().trim() === text) messageEditor.SetText("")
-        selectedTargets = {}
-        passiveNote = false
+        if (roomId !== selectedRoomId) {
+          const draft = drafts.get(roomId)
+          if (draft && draft.text.trim() === text && draft.passive === passive && JSON.stringify(draft.targets) === recipients) drafts.delete(roomId)
+          return
+        }
+        if (messageEditor.Text().trim() === text && passiveNote === passive && JSON.stringify(selectedTargets) === recipients) {
+          messageEditor.SetText("")
+          selectedTargets = {}
+          passiveNote = false
+        }
         lastError = ""
         atBottom = true
         scrollEpoch++
@@ -706,7 +735,7 @@ export default plugin.defineWindow((ctx: Any) => {
 
     const roomList = showRoomList
       ? ui.col({ w: "full", gap: 4, px: 8, py: 8, radius: 8, fill: "surface-1", border: "border-weak", borderWidth: 1 }, [
-          rooms.length > 8
+          rooms.length > 8 || query
             ? ui.field({ key: "room-search", editor: roomSearchEditor, placeholder: "搜索房间…", size: "small", w: "full" })
             : null,
           ui.col({ w: "full", gap: 4, maxH: 260, scrollY: true }, [
@@ -855,7 +884,8 @@ export default plugin.defineWindow((ctx: Any) => {
   function messageList(view: Any) {
     const messages = state?.messages ?? []
     const members = state?.members ?? []
-    const nameOf = (id: string) => members.find((m: Any) => m.id === id)?.name ?? id?.slice?.(0, 10) ?? "system"
+    const byId = new Map<string, Any>(members.map((m: Any) => [m.id, m]))
+    const nameOf = (id: string) => byId.get(id)?.name ?? id?.slice?.(0, 10) ?? "system"
     if (messages.length === 0) return ui.text("还没有消息", { size: 12, color: "text-weak" })
     const nodes: Any[] = []
     let prev: Any = null
@@ -867,7 +897,7 @@ export default plugin.defineWindow((ctx: Any) => {
         continue
       }
 
-      const senderMember = m.senderKind === "member" ? members.find((x: Any) => x.id === m.senderMemberId) : null
+      const senderMember = m.senderKind === "member" ? byId.get(m.senderMemberId) : null
       const who = m.senderKind === "human" ? "我（人类）" : nameOf(m.senderMemberId)
       const senderKey = m.senderKind === "member" ? `m:${m.senderMemberId}` : "human"
       const t = Number(m.createdAt)
@@ -875,7 +905,7 @@ export default plugin.defineWindow((ctx: Any) => {
       prev = { key: senderKey, time: t, kind: m.kind }
 
       const targetIds: string[] = m.targets ?? []
-      const targetMembers = targetIds.map((id) => members.find((x: Any) => x.id === id)).filter(Boolean)
+      const targetMembers = targetIds.map((id) => byId.get(id)).filter(Boolean)
       const allMembers = members.length > 0 && targetIds.length === members.length && members.every((m: Any) => targetIds.includes(m.id))
       const time = new Date(m.createdAt).toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" })
       const whoNode = senderMember
@@ -1033,24 +1063,24 @@ export default plugin.defineWindow((ctx: Any) => {
           : ui.text("只唤醒所选成员", { size: 11, color: "status-success", truncate: true }),
       ]),
       ui.field({
-        key: "composer",
+        key: `composer-${selectedRoomId}`,
         editor: messageEditor,
-        placeholder: "输入消息；不选 @ 就是发给房间里的所有人……",
+        placeholder: passiveNote ? "写下房间记录，不唤醒成员…" : allTo.length ? "输入消息，唤醒所选成员…" : "输入消息，默认唤醒全员…",
         multiline: true,
         w: "full",
         onSubmit: view.Handler((ev: Any) => { void sendMessage(ev.text) }),
       }),
-      ui.row({ gap: 6, align: "center" }, [
-        ui.text("Enter 换行，Mod+Enter 发送", { size: 11, color: "text-weak" }),
+      ui.row({ gap: 6, align: "center", w: "full", wrap: true }, [
+        ui.text(isWindows ? "Ctrl+Enter 发送" : "Mod+Enter 发送", { size: 10, color: "text-weak" }),
         ui.button({
-          text: passiveNote ? "仅记录：开" : "仅记录（不唤醒）",
+          text: passiveNote ? "✓ 仅记录" : "仅记录",
           size: "small",
           variant: passiveNote ? "primary" : "ghost",
           help: "开启后只写入房间记录，不唤醒任何人（会清空已选 @ 目标）",
           onPress: () => { passiveNote = !passiveNote; if (passiveNote) selectedTargets = {}; bump() },
         }),
         ui.spacer(),
-        ui.button({ text: "发送", size: "small", variant: "primary", disabled: busy || sending, onPress: view.Handler(() => sendMessage()) }),
+        ui.button({ text: sending ? "发送中…" : passiveNote ? "保存记录" : allTo.length ? `发送给 ${allTo.length} 人` : "发送", size: "small", variant: "primary", disabled: busy || sending || !messageEditor.Text().trim(), onPress: view.Handler(() => sendMessage()) }),
       ]),
     ])
   }
@@ -1194,7 +1224,7 @@ export default plugin.defineWindow((ctx: Any) => {
                 ui.text(roleLabel, { size: 10, color: m.role === "manager" ? "accent" : "text-weak" }),
                 ui.spacer(),
                 ui.text("●", { size: 9, color: st.busy ? "status-success" : "text-weaker" }),
-                ui.text(st.busy ? "工作中" : "空闲", { size: 10, color: st.busy ? "status-success" : "text-weak" }),
+                ui.text(st.busy ? "工作中" : "空闲", { size: 10, color: st.busy ? "status-success" : st.label === "阻塞" || st.label === "待决策" ? "status-warning" : "text-weak" }),
               ]),
               ui.text(workspaceName(m.agent?.directory), { size: 11, color: "text-weak", truncate: true, help: m.agent?.directory ?? "未记录工作区" }),
               st.detail && st.detail !== "等待任务" ? ui.text(st.detail, { size: 11, color: "text-weak", wrap: true, maxLines: 2, help: st.detail }) : null,
@@ -1649,7 +1679,7 @@ export default plugin.defineWindow((ctx: Any) => {
     ])
   }
 
-  function roomHeader(view: Any) {
+  function roomHeader(view: Any, pendingCount: number) {
     const room = state?.room
     const run = state?.run
     if (!room) return null
@@ -1673,9 +1703,13 @@ export default plugin.defineWindow((ctx: Any) => {
         : waiting
           ? undefined
           : () => controlRun("resumeRun")
-    return ui.col({ w: "full", gap: 6, px: 4 }, [
-      ui.row({ w: "full", gap: 8, align: "center" }, [
-        ui.text(room.name, { size: 15, weight: "semibold", grow: 1, truncate: true }),
+    const roster = (state.members ?? []).map((member: Any) => ({ member, status: memberStatus(member) }))
+    const active = roster.filter((entry: Any) => entry.status.busy).length
+    return ui.col({ w: "full", gap: 8, px: 10, py: 8, radius: 10, fill: "surface-1", border: "border-weak", borderWidth: 1 }, [
+      ui.row({ w: "full", gap: 6, align: "center", wrap: true }, [
+        ui.text(`成员 ${roster.length}`, { size: 13, weight: "semibold", color: "text-strong" }),
+        ui.text(`${active} 执行中`, { size: 11, color: active ? "status-success" : "text-weak" }),
+        ui.spacer(),
         ui.badge({ text: room.mode === "managed" ? "管理模式" : "自由模式", variant: room.mode === "managed" ? "accent" : "neutral" }),
         directories.length > 1
           ? ui.text(`⚠ ${directories.length} 个工作区`, { size: 10, color: "status-warning", help: directories.join("\n") })
@@ -1689,31 +1723,30 @@ export default plugin.defineWindow((ctx: Any) => {
           onPress: autoPress ? view.Handler(autoPress) : undefined,
         }),
       ]),
-      (state?.members ?? []).length > 0
-        ? ui.row({ gap: 10, align: "center", w: "full", px: 4, wrap: true }, (state?.members ?? []).map((m: Any) => {
-            const st = memberStatus(m)
-            return ui.box(
-              {
-                key: `mst-${m.id}`,
-                cursor: "pointer",
-                help: `${m.name} · ${st.label}${st.detail ? ` · ${st.detail}` : ""} · 工作区：${m.agent?.directory ?? "未记录"}`,
+      roster.length
+        ? ui.col({ w: "full", maxH: 88, scrollY: true }, [
+            ui.row({ gap: 5, align: "center", w: "full", wrap: true }, roster.map(({ member: m, status: st }: Any) =>
+              ui.box({
+                key: `mst-${m.id}`, px: 7, py: 4, radius: 6, maxW: 156,
+                fill: st.busy ? "accent-subtle" : "surface-2", cursor: "pointer",
+                help: `${m.name} · ${st.detail} · ${m.agent?.directory ?? "未记录工作区"} · 打开会话`,
                 onPress: view.Handler(() => openSession(m.agent?.sessionId)),
-              },
-              [
+              }, [
                 ui.row({ gap: 4, align: "center" }, [
-                  ui.text("●", { size: 10, color: st.busy ? "status-success" : "text-weaker" }),
-                  ui.text(m.name, { size: 11, weight: st.busy ? "semibold" : "regular", color: st.busy ? "text-strong" : "text-weak", truncate: true }),
+                  ui.text(m.name, { size: 11, maxW: 88, truncate: true, weight: "semibold" }),
+                  ui.text(st.label, { size: 10, color: st.busy ? "status-success" : "text-weak" }),
                 ]),
-              ],
-            )
-          }))
-        : null,
+              ])
+            )),
+          ])
+        : ui.button({ text: "添加会话成员", size: "small", variant: "outline", onPress: () => { tab = "members"; bump() } }),
+      ui.divider(),
       ui.row({ gap: 6, align: "center", w: "full" }, [
         ...["chat:群聊", "members:成员", "decisions:待决策"].map((pair) => {
           const [id, label] = pair.split(":")
           return ui.button({
             key: `tab-${id}`,
-            text: id === "decisions" && (state?.decisions ?? []).some((d: Any) => d.state === "pending") ? `${label} ●` : label,
+            text: id === "decisions" && pendingCount ? `${label} ${pendingCount}` : label,
             size: "small",
             variant: tab === id ? "primary" : "ghost",
             onPress: () => { tab = id; bump() },
@@ -1726,24 +1759,32 @@ export default plugin.defineWindow((ctx: Any) => {
   function mainArea(view: Any) {
     if (!selectedRoomId) {
       return ui.col({ grow: 1, gap: 8, px: 16, py: 16, align: "center", justify: "center" }, [
-        ui.text("选择或创建一个房间", { size: 13, color: "text-weak" }),
+        ui.text("开始协作", { size: 16, weight: "semibold" }),
+        ui.text("进入房间后，添加会话即可开始群聊。", { size: 12, color: "text-weak", wrap: true }),
+        !showNewRoom && !showRoomList ? ui.button({
+          text: overview.rooms?.length ? "选择房间" : "创建第一个房间",
+          variant: "primary", size: "small",
+          onPress: () => { showRoomList = !!overview.rooms?.length; showNewRoom = !showRoomList; bump() },
+        }) : null,
       ])
     }
     if (!state) return ui.row({ grow: 1, align: "center", justify: "center", gap: 8 }, [ui.loader(), ui.text("加载房间状态…", { size: 12, color: "text-weak" })])
-    const pendingHere = (state?.decisions ?? []).filter((d: Any) => d.state === "pending").length
+    const pendingHere = (state?.decisions ?? []).filter((d: Any) => d.state === "pending")
+    const first = pendingHere[0]
     return ui.col({ grow: 1, minH: 0, w: "full", gap: 8, px: 4 }, [
-      roomHeader(view),
-      pendingHere > 0 && tab !== "decisions"
+      roomHeader(view, pendingHere.length),
+      first && tab !== "decisions"
         ? ui.row(
             { w: "full", px: 10, py: 6, radius: 6, fill: "surface-2", border: "status-warning", borderWidth: 1, gap: 8, align: "center" },
             [
-              ui.text("●", { size: 10, color: "status-warning" }),
-              ui.text(`${pendingHere} 项等待你处理`, { size: 12, weight: "semibold", color: "text-strong", grow: 1 }),
-              ui.button({ text: "查看", size: "small", variant: "outline", onPress: () => { tab = "decisions"; bump() } }),
+              ui.col({ grow: 1, minW: 0, gap: 3 }, [
+                ui.text(`待处理 ${pendingHere.length} · ${first.category === "player_test" ? "玩家测试" : first.category === "stage_acceptance" ? "阶段验收" : "待决策"}`, { size: 11, weight: "semibold", color: "status-warning" }),
+                ui.text(first.test?.objective || first.title, { size: 13, weight: "semibold", color: "text-strong", truncate: true }),
+              ]),
+              ui.button({ text: "去处理", size: "small", variant: "outline", onPress: () => { expandedDecision = first.id; tab = "decisions"; bump() } }),
             ],
           )
         : null,
-      ui.divider(),
       tab === "chat" ? chatTab(view) : tab === "members" ? membersTab(view) : decisionsTab(view),
     ])
   }
@@ -1816,22 +1857,22 @@ export default plugin.defineWindow((ctx: Any) => {
         (state?.tasks ?? []).map((t: Any) => `${t.id}:${t.state}`).join(","),
         (() => {
           try {
+            if (tab !== "members") return ""
             return (Sessions.List() ?? []).map((s: Any) => s.id).join(",")
           } catch {
             return ""
           }
         })(),
-        lastSig,
       ].join("|")
       const pendingAll: Any[] = overview?.pendingDecisions ?? []
       return view.Memo("rooms-panel", version, () =>
         ui.col({ w: "full", h: "full", minH: 0, align: "center", pad: 10, fill: "bg-base" }, [
           ui.col({ w: "full", maxW: 620, grow: 1, minH: 0, gap: 8 }, [
             ui.row({ w: "full", gap: 8, align: "center" }, [
-              ui.text("Rooms", { size: 16, weight: "semibold", grow: 1 }),
+              ui.text(`协作房间 · ${overview.rooms?.length ?? 0}`, { size: 16, weight: "semibold", grow: 1 }),
               pendingAll.length > 0
                 ? ui.button({
-                    text: `待决策 ${pendingAll.length}`,
+                    text: `全部待处理 ${pendingAll.length}`,
                     size: "small",
                     variant: "outline",
                     help: "跳到有待决策事项的房间",

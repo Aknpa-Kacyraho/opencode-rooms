@@ -967,9 +967,9 @@ export class RoomService {
 
   listMessages(roomId: ID, options: { since?: number; limit?: number } = {}): RoomMessage[] {
     const limit = Math.min(Math.max(options.limit ?? 100, 1), 500)
-    const rows = options.since
-      ? this.store.all("SELECT * FROM messages WHERE room_id = ? AND created_at > ? ORDER BY created_at ASC LIMIT ?", roomId, options.since, limit)
-      : this.store.all("SELECT * FROM (SELECT * FROM messages WHERE room_id = ? ORDER BY created_at DESC LIMIT ?) ORDER BY created_at ASC", roomId, limit)
+    const rows = options.since != null
+      ? this.store.all("SELECT * FROM messages WHERE room_id = ? AND created_at > ? ORDER BY created_at ASC, rowid ASC LIMIT ?", roomId, options.since, limit)
+      : this.store.all("SELECT * FROM messages WHERE room_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?", roomId, limit).reverse()
     return rows.map((r) => this.mapMessage(r))
   }
 

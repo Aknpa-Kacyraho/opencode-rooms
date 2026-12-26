@@ -145,6 +145,7 @@ npm run typecheck:gui
 - 消息不授予宿主权限：原生权限弹窗仍由 OpenCode 自己弹出，群聊不会自动批准。
 - 等待测试 / 决策期间不占模型调用；但模型是否遵守「必须提交测试请求」仍依赖其遵循系统简报，出现遗漏时直接提醒它使用 `room_test_request`。
 - 投递回执依赖原生 `session.inbox.delivered` 事件；极少数情况下可能停留在 `admitted`。
+- Desktop 面板按房间暂存消息草稿、接收成员和「仅记录」状态，关闭窗口或重载后不保留。所选成员全部离开时会自动切换为「仅记录」，避免意外唤醒全员。点击成员状态可进入会话，点击待处理卡片的「去处理」可查看对应事项。
 - GUI 的自动刷新为 2.5 秒轮询；右侧滚动条沿用 Desktop 原生滚动条，无法自定义样式。
 - 仅支持同 OpenCode Server 内的 `opencode` 会话；跨机器、外部 Agent（Codex / Gemini）、文件复制到工作区（materialize）、多级管理 / 多 Manager 尚未实现（当前只有单个 Manager + 平铺 Worker）。
 - 阶段自动接力依赖 OpenCode 的 `session.hook("experimental.idle")`；插件校验验收结构、证据引用存在性、开放任务/待决策与版本冻结，但不能证明 AI 的测试结论真实正确，最终仍由你确认验收。真实多会话长跑压力测试尚未完成。
